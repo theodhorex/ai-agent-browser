@@ -7,25 +7,58 @@ export LINTAS_RUNTIME="${LINTAS_RUNTIME:-$PWD/.runtime}"
 if [[ -S /dev/stdin && "${1:-}" != read ]]; then exec < <(cat); fi
 if [[ -S /dev/stdout ]]; then exec > >(cat); fi
 if [[ -S /dev/stderr ]]; then exec 2> >(cat >&2); fi
+ensure_runtime() {
+  mkdir -p -- "$LINTAS_RUNTIME"
+  if [[ -L "$LINTAS_RUNTIME" || ! -O "$LINTAS_RUNTIME" || "$(stat -c %a -- "$LINTAS_RUNTIME")" != 700 ]]; then
+    echo "Direktori runtime wajib privat dengan mode 700." >&2; exit 1
+  fi
+}
+show_app_error() {
+  local message
+  message="$(grep -v '^LINTAS_READY' "$LINTAS_RUNTIME/app.log" 2>/dev/null | tail -n 5)"
+  [[ -n "$message" ]] || message='Chromium atau panel gagal dimulai. Jalankan ./lintas doctor.'
+  if command -v zenity >/dev/null 2>&1; then
+    zenity --error --title "Lintas Browser" --text "Lintas gagal dimulai.
+
+$message" >/dev/null 2>&1 || true
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send "Lintas Browser" "Lintas gagal dimulai. Jalankan ./lintas doctor."
+  else
+    echo "$message" >&2
+  fi
+}
 case "${1:-help}" in
   app)
-    echo 'Lintas Browser · Memulai Chromium dan layanan MCP…'
-    if ./lintas start; then exit 0; else result=$?; fi
-    if [[ "$result" = 73 ]]; then
-      echo 'Lintas sudah berjalan. Lihat jendela Lintas yang terbuka.'
-      ./lintas status || true
-    else
-      echo "Lintas gagal dijalankan (kode $result)."
+    ensure_runtime
+    if ./lintas status >/dev/null 2>&1; then
+      ./lintas panel
+      exit $?
     fi
-    if [[ -t 0 ]]; then read -r -p 'Tekan Enter untuk menutup.' || true; fi
-    exit "$result"
+    log="$LINTAS_RUNTIME/app.log"
+    : > "$log"; chmod 600 -- "$log"
+    nohup setsid ./lintas start >>"$log" 2>&1 </dev/null &
+    pid=$!
+    ready=0
+    for _ in $(seq 1 250); do
+      if grep -q '^LINTAS_READY desktop' "$log" 2>/dev/null; then ready=1; break; fi
+      if grep -q '^LINTAS_READY reader' "$log" 2>/dev/null; then break; fi
+      if ! kill -0 "$pid" 2>/dev/null; then break; fi
+      sleep 0.1
+    done
+    if [[ "$ready" = 1 ]]; then exit 0; fi
+    kill "$pid" 2>/dev/null || true
+    sleep 0.3
+    kill -9 "$pid" 2>/dev/null || true
+    show_app_error
+    exit 1
     ;;
   start|reader)
-    mkdir -p -- "$LINTAS_RUNTIME"
-    if [[ -L "$LINTAS_RUNTIME" || ! -O "$LINTAS_RUNTIME" || "$(stat -c %a -- "$LINTAS_RUNTIME")" != 700 ]]; then
-      echo "Direktori runtime wajib privat dengan mode 700." >&2; exit 1
-    fi
+    ensure_runtime
     exec flock --verbose -E 73 -n -F "$LINTAS_RUNTIME/lock" node src/service.ts "$1"
+    ;;
+  panel|on|off|toggle)
+    ensure_runtime
+    exec node src/client.ts "$1"
     ;;
   mcp|cli|read|status) exec node src/client.ts "$@" ;;
   codex) shift; exec codex -c "mcp_servers.lintas.command='$PWD/lintas'" -c "mcp_servers.lintas.args=['mcp','Codex']" "$@" ;;
@@ -43,12 +76,14 @@ case "${1:-help}" in
   demo) exec node scripts/demo.ts ;;
   doctor) shift; exec node scripts/doctor.ts "$@" ;;
   install-desktop) exec node scripts/desktop-install.ts ;;
-  *) echo 'Lintas · riset web lokal
+  *) echo 'Lintas · peramban Chromium lokal dengan kendali agen
   ./lintas demo          Uji dua klien MCP dengan data contoh, tanpa internet
   ./lintas doctor [--web]  Uji panel dan Chromium, gunakan --web untuk menguji ETHGlobal
   ./lintas install-desktop  Pasang ikon Lintas Browser di menu aplikasi Linux
-  ./lintas status        Tampilkan mode layanan yang sedang berjalan
-  ./lintas start         Buka panel Chromium, atau mode baca jika gagal
+  ./lintas status        Tampilkan mode layanan dan sakelar Lintas agen
+  ./lintas start         Buka jendela Chromium + panel Lintas, atau mode baca jika gagal
+  ./lintas panel         Tampilkan kembali tab panel di jendela browser yang berjalan
+  ./lintas off|on|toggle Matikan, nyalakan, atau balik sakelar Lintas agen
   ./lintas reader        Mulai layanan tanpa Chromium
   ./lintas read URL      Baca satu halaman publik dengan atau tanpa layanan
   ./lintas cli [nama]    Gunakan JSON per baris lewat stdin

@@ -1,4 +1,4 @@
-import type { Browser } from 'playwright-core';
+import type { Browser, BrowserContext } from 'playwright-core';
 import type { Workspace } from './desktop.ts';
 import { Controller } from './controller.ts';
 
@@ -12,20 +12,38 @@ export function reasonFor(error: unknown) {
     return 'Layar tidak tersedia. Jalankan dari sesi desktop Linux yang aktif.';
   if (/shared librar|missing dependencies/i.test(log))
     return 'Pustaka sistem untuk Chromium belum lengkap. Periksa pemasangan browser.';
+  if (/ProcessSingleton|SingletonLock|profile.*(lock|in use|digunakan)/i.test(log))
+    return 'Profil browser Lintas sedang dipakai proses lain. Tutup jendela Lintas yang lama lalu coba lagi.';
   return 'Chromium atau panel gagal dimulai. Jalankan ./lintas doctor untuk diagnosis.';
 }
-export async function boot(desktop: boolean) {
+export type BootOptions = {
+  agentEnabled?: boolean;
+  onEnabledChange?: (enabled: boolean) => void | Promise<void>;
+};
+export async function boot(desktop: boolean, options: BootOptions = {}) {
+  let context: BrowserContext | undefined;
   let browser: Browser | undefined;
   if (desktop) {
     try {
       const driver = await import('./desktop.ts');
-      browser = await driver.launch();
-      const ws: Workspace = new driver.Workspace(browser);
-      const controller = new Controller(ws);
+      context = await driver.launchProfile();
+      browser = context.browser() ?? undefined;
+      if (!browser) throw Error('Browser unavailable');
+      const ws: Workspace = new driver.Workspace(browser, context);
+      const controller = new Controller(ws, undefined, options.onEnabledChange);
+      await controller.setEnabled(options.agentEnabled ?? true, false);
       const panel = await ws.panel(controller);
       if (!browser.isConnected() || panel.isClosed()) throw Error('Panel unavailable');
-      return { browser, controller, panel, mode: 'desktop' as const };
+      return {
+        browser,
+        context,
+        controller,
+        panel,
+        workspace: ws,
+        mode: 'desktop' as const,
+      };
     } catch (e) {
+      await context?.close().catch(() => {});
       await browser?.close().catch(() => {});
       console.error(reasonFor(e));
       console.error(
@@ -33,5 +51,14 @@ export async function boot(desktop: boolean) {
       );
     }
   }
-  return { controller: new Controller(), mode: 'reader' as const, browser: undefined, panel: undefined };
+  const controller = new Controller(undefined, undefined, options.onEnabledChange);
+  await controller.setEnabled(options.agentEnabled ?? true, false);
+  return {
+    controller,
+    mode: 'reader' as const,
+    browser: undefined,
+    context: undefined,
+    panel: undefined,
+    workspace: undefined,
+  };
 }

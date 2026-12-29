@@ -87,6 +87,38 @@ test('dua agen dengan nama yang sama tidak dapat saling menggantikan', async () 
   await c.expire(Infinity);
   assert.deepEqual(c.list(), []);
 });
+test('sakelar agen menutup sesi berjalan dan menolak permintaan baru', async () => {
+  const events: string[] = [],
+    changes: boolean[] = [];
+  const desk: Desktop = {
+    async open() {
+      throw Error('tidak dipakai');
+    },
+    async observe() {
+      throw Error('tidak dipakai');
+    },
+    async show() {},
+    async close(id) {
+      events.push('close ' + id);
+    },
+  };
+  const c = new Controller(desk, undefined, (enabled) => {
+    changes.push(enabled);
+  });
+  const a = peer(c);
+  const { id } = await a('session_open', { task: 'A' });
+  await c.setEnabled(false);
+  assert.equal(c.enabled, false);
+  assert.deepEqual(c.list(), []);
+  assert.deepEqual(events, ['close ' + id]);
+  assert.deepEqual(changes, [false]);
+  assert.equal((await a('session_open', { task: 'B' })).code, 'DISABLED');
+  assert.equal((await a('session_status', { id })).code, 'DISABLED');
+  await c.setEnabled(true, false);
+  assert.equal(c.enabled, true);
+  assert.deepEqual(changes, [false]);
+  assert.equal((await a('session_open', { task: 'C' })).ok, true);
+});
 test('pengambilalihan saat permintaan berjalan membuang hasil yang belum dikirim', async () => {
   let finish!: (r: Reading) => void;
   const c = new Controller(

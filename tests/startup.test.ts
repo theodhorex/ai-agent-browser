@@ -1,7 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, openSync, closeSync } from 'node:fs';
+import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import {
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  openSync,
+  closeSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { demoURL } from '../src/common.ts';
@@ -85,7 +94,7 @@ test('dua klien MCP tetap dapat bekerja ketika panel tidak dapat dimulai', async
       encoding: 'utf8',
       timeout: 3000,
     });
-    assert.deepEqual(JSON.parse(info.stdout), { ok: true, mode: 'reader' });
+    assert.deepEqual(JSON.parse(info.stdout), { ok: true, mode: 'reader', enabled: true });
     const a = await f.peer('A'),
       b = await f.peer('B');
     const [first, second] = await Promise.all([
@@ -105,5 +114,74 @@ test('dua klien MCP tetap dapat bekerja ketika panel tidak dapat dimulai', async
     assert.match(String(two.text), /Pasar Sisa/);
   } finally {
     await f.end();
+  }
+});
+
+test('sakelar offline tersimpan privat dan dihormati layanan', { timeout: 20000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lintas-switch-'));
+  const env = { HOME: process.env.HOME!, PATH: process.env.PATH!, LINTAS_RUNTIME: dir };
+  const run = (args: string[]) =>
+    spawnSync('./lintas', args, {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+      encoding: 'utf8',
+    });
+  let service: ChildProcess | undefined;
+  try {
+    const off = run(['off']);
+    assert.equal(off.status, 0, off.stderr);
+    assert.match(off.stdout, /dimatikan/);
+    const file = join(dir, 'settings.json');
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { agentEnabled: false });
+    assert.equal(JSON.parse(run(['status']).stdout).code, 'OFFLINE');
+
+    // Mode baca mandiri tetap jalan meski sakelar agen mati.
+    const readOff = run(['read', demoURL + 'aturan']);
+    assert.equal(readOff.status, 0, readOff.stderr);
+    assert.match(readOff.stdout, /2–4 orang/);
+
+    service = spawn('./lintas', ['reader'], {
+      env: { ...env, PLAYWRIGHT_BROWSERS_PATH: join(dir, 'missing') },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    await new Promise<void>((resolve, reject) => {
+      let out = '';
+      const timer = setTimeout(() => reject(Error('Layanan tidak siap: ' + out)), 5000);
+      service!.stdout!.setEncoding('utf8');
+      service!.stdout!.on('data', (chunk: string) => {
+        out += chunk;
+        if (out.includes('Terminal kendali')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      service!.once('exit', () => {
+        clearTimeout(timer);
+        reject(Error('Layanan berhenti: ' + out));
+      });
+    });
+    assert.deepEqual(JSON.parse(run(['status']).stdout), {
+      ok: true,
+      mode: 'reader',
+      enabled: false,
+    });
+    const toggled = run(['toggle']);
+    assert.equal(toggled.status, 0, toggled.stderr);
+    assert.match(toggled.stdout, /aktif/);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).agentEnabled, true);
+    assert.deepEqual(JSON.parse(run(['status']).stdout), {
+      ok: true,
+      mode: 'reader',
+      enabled: true,
+    });
+  } finally {
+    if (service && service.exitCode === null) {
+      service.stdin!.end('quit\n');
+      await Promise.race([once(service, 'exit'), new Promise((r) => setTimeout(r, 2000))]);
+      if (service.exitCode === null) service.kill();
+    }
+    rmSync(dir, { recursive: true, force: true });
   }
 });

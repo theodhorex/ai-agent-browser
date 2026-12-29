@@ -30,14 +30,36 @@ export class Controller {
   #sessions = new Map<string, Session>();
   #desktop?: Desktop;
   #read: typeof read;
-  constructor(desktop?: Desktop, reader = read) {
+  #enabled = true;
+  #onEnabled?: (enabled: boolean) => void | Promise<void>;
+  constructor(
+    desktop?: Desktop,
+    reader = read,
+    onEnabled?: (enabled: boolean) => void | Promise<void>,
+  ) {
     this.#desktop = desktop;
     this.#read = reader;
+    this.#onEnabled = onEnabled;
+  }
+  get enabled() {
+    return this.#enabled;
+  }
+  async setEnabled(enabled: boolean, notify = true) {
+    this.#enabled = enabled;
+    if (!enabled) await this.expire(Infinity);
+    if (notify) await this.#onEnabled?.(enabled);
   }
   async call(raw: unknown): Promise<Result> {
     try {
       const r = request.parse(raw);
       if (r.expires < Date.now()) throw new Fault('TIMEOUT', 'Permintaan sudah kedaluwarsa.');
+      if (!this.#enabled) {
+        if (r.tool === 'disconnect') return { ok: true };
+        throw new Fault(
+          'DISABLED',
+          'Lintas agen sedang dimatikan. Nyalakan di panel atau dengan ./lintas on.',
+        );
+      }
       const active = [...this.#sessions.values()].find((s) => s.owner === r.owner);
       if (r.tool === 'disconnect') {
         if (active) await this.#remove(active);

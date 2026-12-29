@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="id">
+<html lang="id" translate="no">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="google" content="notranslate" />
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
@@ -92,6 +93,64 @@
       }
       #connection[data-off]:before {
         background: #ffb357;
+      }
+      .header-controls {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 12px 18px;
+        flex-wrap: wrap;
+      }
+      .switch {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.28);
+        color: white;
+        border-radius: 999px;
+        padding: 5px 13px 5px 7px;
+        min-height: 36px;
+        font-size: 13px;
+        font-weight: 650;
+      }
+      .switch:hover {
+        background: rgba(255, 255, 255, 0.17);
+        border-color: rgba(255, 255, 255, 0.55);
+      }
+      .switch .track {
+        width: 34px;
+        height: 20px;
+        border-radius: 999px;
+        background: #718693;
+        position: relative;
+        flex: none;
+        transition: background 0.15s;
+      }
+      .switch .track:after {
+        content: '';
+        position: absolute;
+        top: 3px;
+        left: 3px;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: white;
+        transition: transform 0.15s;
+      }
+      .switch[aria-checked='true'] .track {
+        background: #38c7a5;
+      }
+      .switch[aria-checked='true'] .track:after {
+        transform: translateX(14px);
+      }
+      .switch:focus-visible {
+        outline: 3px solid #8dbdff;
+        outline-offset: 3px;
+      }
+      .switch:disabled {
+        opacity: 0.55;
+        cursor: wait;
       }
       .title {
         align-items: end;
@@ -283,13 +342,15 @@
       .warning {
         color: #a93121;
       }
-      #empty {
+      #empty,
+      #disabled {
         padding: 42px 28px;
         text-align: center;
       }
-      #empty p {
-        max-width: 480px;
-        margin: 8px auto 20px;
+      #empty p,
+      #disabled p {
+        max-width: 540px;
+        margin: 8px auto 0;
         color: var(--muted);
         font-size: 15px;
       }
@@ -372,7 +433,20 @@
             <path d="M4 28h7q5 0 10-10T31 8h7" stroke="#69e1c3" /></svg
           >Lintas
         </div>
-        <span id="connection">Menghubungkan…</span>
+        <div class="header-controls">
+          <button
+            id="agent-toggle"
+            class="switch"
+            type="button"
+            role="switch"
+            aria-checked="true"
+            title="Matikan atau nyalakan Lintas agen"
+          >
+            <span class="track" aria-hidden="true"></span
+            ><span id="agent-label">Lintas aktif</span>
+          </button>
+          <span id="connection">Menghubungkan…</span>
+        </div>
       </div>
     </header>
     <main class="shell">
@@ -384,31 +458,34 @@
         <span id="count"></span>
       </div>
       <form id="navigate" hidden>
-        <label for="address">Buka halaman publik</label>
+        <label for="address">Buka alamat atau cari di web</label>
         <input
           id="address"
-          type="url"
+          type="text"
+          inputmode="url"
           required
           maxlength="1500"
           autocomplete="off"
           spellcheck="false"
-          value="https://ethglobal.com/showcase"
+          placeholder="Cari atau ketik alamat"
           aria-describedby="domains"
         />
         <button class="primary" type="submit">Buka tab</button>
         <small id="domains"
-          >ETHGlobal dan Devpost tersedia secara bawaan. Tab manual terpisah dari sesi agen.</small
+          >Ketik alamat atau kata kunci. Tab manual memakai profil Chromium ini; sesi agen tetap
+          dibatasi daftar izin.</small
         >
       </form>
       <div id="notice" role="status"></div>
       <section id="sessions" aria-label="Sesi riset"></section>
       <p id="note">
-        Saat kamu mengambil alih, agen berhenti menerima hasil. Lanjutkan sesi hanya jika halaman boleh
-        dibaca lagi. Tutup sesi untuk menghapus tab dan buktinya.
+        Tab manual adalah tab Chromium biasa: login, formulir, unduhan, dan riwayat memakai profil
+        browser ini. Saat kamu mengambil alih sesi agen, agen berhenti menerima hasil; tab agen
+        tetap berada di konteks terpisah. Jangan masukkan data pribadi ke tugas agen.
       </p>
       <footer>
-        <span>Riset publik saja · Jangan masukkan data pribadi.</span
-        ><span>Sesi berakhir setelah 30 menit tanpa aktivitas.</span>
+        <span>Tab manual: browser Chromium dengan profil lokal.</span
+        ><span>Sesi agen berakhir setelah 30 menit tanpa aktivitas.</span>
       </footer>
     </main>
     <script>
@@ -428,11 +505,19 @@
           state: 'agent',
         }));
       let rows = sample(),
+        enabled = true,
         last = '',
         confirming = '',
-        working = false;
+        working = false,
+        toggling = false;
       async function local(action, id) {
-        if (action === 'list') return rows;
+        if (action === 'list') return { enabled, items: rows };
+        if (action === 'setAgent') {
+          enabled = id === 'true';
+          if (!enabled) rows = [];
+          return { ok: true, enabled };
+        }
+        if (!enabled) return { ok: false, message: 'Lintas agen sedang dimatikan.' };
         if (action === 'demo') rows = sample();
         if (action === 'close') rows = rows.filter((r) => r.id !== id);
         if (action === 'take' || action === 'resume')
@@ -440,6 +525,35 @@
         return { ok: true };
       }
       const send = preview ? local : window.lintas;
+      const agentToggle = $('agent-toggle');
+      function renderToggle() {
+        agentToggle.setAttribute('aria-checked', String(enabled));
+        agentToggle.dataset.mode = enabled ? 'on' : 'off';
+        agentToggle.disabled = toggling;
+        $('agent-label').textContent = enabled ? 'Lintas aktif' : 'Lintas mati';
+        agentToggle.title = enabled
+          ? 'Matikan Lintas agen; browser tetap bisa dipakai'
+          : 'Nyalakan Lintas agen';
+      }
+      agentToggle.addEventListener('click', async () => {
+        if (toggling) return;
+        toggling = true;
+        renderToggle();
+        $('notice').textContent = '';
+        try {
+          const result = await send('setAgent', String(!enabled));
+          if (!result.ok) $('notice').textContent = result.message || 'Sakelar gagal diubah.';
+          else {
+            enabled = result.enabled !== false;
+            if (!enabled) confirming = '';
+          }
+        } catch {
+          $('notice').textContent = 'Sakelar belum terkonfirmasi. Periksa layanan Lintas.';
+        } finally {
+          toggling = false;
+          await refresh();
+        }
+      });
       const form = $('navigate');
       form.hidden = preview;
       form.addEventListener('submit', async (event) => {
@@ -447,7 +561,7 @@
         const submit = form.querySelector('button');
         if (submit.disabled) return;
         submit.disabled = true;
-        $('notice').textContent = 'Memeriksa alamat dan memuat halaman…';
+        $('notice').textContent = 'Membuka tab di Chromium…';
         try {
           const result = await send('openPublic', $('address').value.trim());
           $('notice').textContent = result.ok ? '' : result.message || 'Halaman tidak tersedia.';
@@ -472,14 +586,26 @@
         return b;
       }
       function render(items) {
-        const key = JSON.stringify([items, confirming]);
+        const key = JSON.stringify([enabled, items, confirming]);
         if (last === key) return;
         last = key;
         const focus = document.activeElement.dataset;
-        $('count').textContent = items.length + ' / 2';
+        $('count').textContent = enabled ? items.length + ' / 2' : 'Mati';
         const area = $('sessions');
         area.replaceChildren();
-        if (!items.length) {
+        if (!enabled) {
+          const box = node('div', '');
+          box.id = 'disabled';
+          box.append(
+            node('h2', '', 'Lintas agen dimatikan'),
+            node(
+              'p',
+              '',
+              'Browser tetap bisa dipakai seperti biasa. Tab manual, riwayat, login, dan formulir tidak terpengaruh. Nyalakan sakelar Lintas di atas untuk memakai sesi agen lagi.',
+            ),
+          );
+          area.append(box);
+        } else if (!items.length) {
           const box = node('div', '');
           box.id = 'empty';
           box.append(
@@ -545,13 +671,17 @@
       }
       async function refresh() {
         try {
-          const items = await send('list');
+          const data = await send('list');
+          const list = Array.isArray(data) ? data : data.items;
+          enabled = Array.isArray(data) ? true : data.enabled !== false;
+          renderToggle();
           $('connection').textContent = preview ? 'Simulasi lokal' : 'Terhubung';
           $('connection').removeAttribute('data-off');
-          render(items);
+          render(list);
         } catch {
           $('connection').textContent = 'Terputus';
           $('connection').dataset.off = '';
+          agentToggle.disabled = true;
           $('notice').textContent = 'Koneksi terputus. Periksa layanan Lintas di terminal.';
           $('sessions').replaceChildren();
           last = '';
@@ -579,11 +709,12 @@
       });
       if (preview)
         $('note').textContent =
-          'Ini simulasi tampilan. Tombol di sini hanya mengubah contoh. Untuk mengendalikan tab sungguhan, jalankan ./lintas start dari folder proyek.';
+          'Ini simulasi tampilan. Sakelar dan tombol di sini hanya mengubah contoh. Untuk membuka tab sungguhan, jalankan ./lintas start dari folder proyek.';
+      renderToggle();
       refresh();
       if (!preview)
         setInterval(() => {
-          if (!working) refresh();
+          if (!working && !toggling) refresh();
         }, 750);
     </script>
   </body>

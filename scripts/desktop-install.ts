@@ -6,21 +6,19 @@ const folder = join(process.env.XDG_DATA_HOME || join(homedir(), '.local/share')
 const launcher = join(folder, 'lintas-browser.desktop');
 const root = process.cwd();
 if (/[\x00-\x1f"\\$`%]/.test(root)) throw new Error('Gunakan jalur proyek Linux tanpa karakter khusus.');
-// Some GNOME installations have no default terminal registered for Terminal=true.
-const terminal = existsSync('/usr/bin/alacritty');
+// `lintas app` starts the browser detached and reports failures itself, so menu
+// launches do not depend on a terminal emulator being installed.
 const command = root.includes(' ') ? '"' + root + '/lintas"' : root + '/lintas';
-const exec = terminal
-  ? '/usr/bin/alacritty --title "Lintas Browser" --command ' + command + ' app'
-  : command + ' app';
+const exec = command + ' app';
 const entry = [
   '[Desktop Entry]',
   'Type=Application',
   'Version=1.0',
   'Name=Lintas Browser',
-  'Comment=Jelajah situs publik dan kelola sesi riset agen',
+  'Comment=Jelajah web dan kelola sesi riset agen',
   'Exec=' + exec,
   'Icon=' + root + '/panel/lintas.svg',
-  'Terminal=' + String(!terminal),
+  'Terminal=false',
   'Categories=Network;WebBrowser;',
   'StartupNotify=false',
   'X-Lintas-Managed=true',
