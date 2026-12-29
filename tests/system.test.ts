@@ -6,7 +6,14 @@ import { readdirSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Controller, type Desktop } from '../src/controller.ts';
 import { demoURL } from '../src/common.ts';
-import { checked, extract, publicAddress, read, type Reading } from '../src/reader.ts';
+import {
+  checked,
+  extract,
+  pickPublicDestination,
+  publicAddress,
+  read,
+  type Reading,
+} from '../src/reader.ts';
 import { demo } from '../scripts/demo.ts';
 import { startFixture } from '../scripts/fixture.ts';
 
@@ -166,6 +173,36 @@ test('tolak jaringan lokal dan rentang khusus', () => {
   ])
     assert.equal(publicAddress(ip), false, ip);
   for (const ip of ['1.1.1.1', '2606:4700:4700::1111']) assert.equal(publicAddress(ip), true);
+});
+test('DNS campuran hanya memilih alamat publik yang tervalidasi', () => {
+  assert.deepEqual(
+    pickPublicDestination([
+      { address: 'fd00:aa:bb:2040::681a:96', family: 6 },
+      { address: '104.26.0.150', family: 4 },
+      { address: '2606:4700:20::681a:96', family: 6 },
+    ]),
+    { address: '104.26.0.150', family: 4 },
+  );
+  assert.deepEqual(
+    pickPublicDestination([
+      { address: '10.0.0.3', family: 4 },
+      { address: '2606:4700:20::681a:96', family: 6 },
+    ]),
+    { address: '2606:4700:20::681a:96', family: 6 },
+  );
+  assert.throws(
+    () =>
+      pickPublicDestination([
+        { address: '127.0.0.1', family: 4 },
+        { address: 'fd00::1', family: 6 },
+      ]),
+    { code: 'DENIED' },
+  );
+  assert.throws(() => pickPublicDestination([]), { code: 'DENIED' });
+  assert.throws(
+    () => pickPublicDestination([{ address: '104.26.0.150', family: 6 }]),
+    { code: 'DENIED' },
+  );
 });
 test('parser inert membuang formulir, skrip dan tautan di luar izin', () => {
   const v = extract(

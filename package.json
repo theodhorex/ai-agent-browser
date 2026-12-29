@@ -1,6 +1,6 @@
 {
   "name": "lintas-browser",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "demo": "./lintas demo",
     "bench": "node scripts/bench.ts",
-    "test:browser": "node --test --test-isolation=none tests/chromium.live.ts"
+    "test:browser": "node --test --test-isolation=none tests/chromium.live.ts",
+    "test:live": "node --test --test-isolation=none tests/public.live.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.31.0",

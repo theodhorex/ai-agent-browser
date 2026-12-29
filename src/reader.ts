@@ -48,6 +48,18 @@ export function publicAddress(ip: string) {
   const a = ipaddr.parse(ip);
   return a.range() === 'unicast' && (a.kind() === 'ipv4' || /^[23]/i.test(a.toNormalizedString()));
 }
+export function pickPublicDestination(addresses: { address: string; family: number }[]) {
+  // Local resolvers may return private or translation addresses next to public ones.
+  // Discard those and pin only an address that passed the public-range check.
+  const valid = addresses.filter(
+    (a) =>
+      (a.family === 4 || a.family === 6) &&
+      a.family === isIP(a.address) &&
+      publicAddress(a.address),
+  );
+  if (!valid.length) throw new Fault('DENIED', 'Alamat jaringan tidak diizinkan.');
+  return valid.find((a) => a.family === 4) ?? valid[0];
+}
 export type Resource = { body: Buffer; type: string; status: number; url: string; location?: string };
 export async function resource(raw: string, signal: AbortSignal): Promise<Resource> {
   const u = checked(raw);
@@ -63,11 +75,8 @@ export async function resource(raw: string, signal: AbortSignal): Promise<Resour
       signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
     ),
   ]);
-  if (!addresses.length || addresses.some((a) => !publicAddress(a.address))) {
-    throw new Fault('DENIED', 'Alamat jaringan tidak diizinkan.');
-  }
-  // Pin the validated destination, keep the original TLS hostname and certificate checks.
-  const dest = addresses.find((x) => x.family === 4) ?? addresses[0];
+  // Pin a validated public destination, keeping the original TLS hostname and certificate checks.
+  const dest = pickPublicDestination(addresses);
   return new Promise((resolve, reject) => {
     const req = get(
       u,
@@ -76,7 +85,7 @@ export async function resource(raw: string, signal: AbortSignal): Promise<Resour
         signal,
         family: dest.family,
         lookup: (_host, _options, done) => done(null, dest.address, dest.family),
-        headers: { 'user-agent': 'LintasBrowser/0.2 (public research)', 'accept-encoding': 'identity' },
+        headers: { 'user-agent': 'LintasBrowser/0.3 (public research)', 'accept-encoding': 'identity' },
       },
       (res) => {
         const status = res.statusCode ?? 0;

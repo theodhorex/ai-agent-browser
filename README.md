@@ -1,6 +1,6 @@
 # Lintas Browser
 
-Lintas menghubungkan dua klien MCP ke satu layanan riset publik. Masing-masing mendapat sesi dan daftar sumber sendiri. Pengguna dapat mengambil alih satu sesi tanpa menghentikan yang lain.
+**Prototipe lokal 0.3 · 29 Desember 2026.** Lintas menghubungkan dua klien MCP ke satu layanan riset publik. Masing-masing mendapat sesi dan daftar sumber sendiri. Pengguna dapat mengambil alih satu sesi tanpa menghentikan yang lain. Chromium, panel, dan pembacaan halaman ETHGlobal sudah terverifikasi di laptop ini; ini belum browser harian final.
 
 ## Pemasangan di Linux
 
@@ -81,6 +81,8 @@ Tindakan yang telah mencapai situs tidak bisa ditarik kembali. Putusnya klien me
 Dengan atau tanpa layanan, coba `./lintas read https://demo.lintas.invalid/aturan`. Jika jaringan tersedia, coba `./lintas read https://ethglobal.com/showcase`. Kolom `partial` menandakan teks sangat pendek atau terpotong. Tetap verifikasi tanggal dan edisi acara pada sumber resmi.
 
 - [Daftar domain](allowed-hosts.json) awal berisi ETHGlobal dan Devpost, termasuk varian www. Tambahkan hanya nama host publik yang dipercaya, satu per entri JSON, lalu mulai ulang layanan. Izin berlaku per nama host. CDN, subdomain acara dan aset eksternal memerlukan entri sendiri.
+- Hasil uji jaringan 29 Desember 2026: halaman `ethglobal.com/showcase` berhasil dibaca lewat HTML dan dibuka di Chromium. `devpost.com` mengembalikan HTTP 403 dari challenge Cloudflare; Lintas melaporkannya sebagai `SOURCE_UNAVAILABLE` dan tidak mencoba melewati challenge tersebut.
+- Jika resolver mengembalikan alamat publik dan alamat privat/terjemahan sekaligus, Lintas hanya memilih alamat publik yang lolos validasi. Jika tidak ada alamat publik yang valid, permintaan ditolak.
 - Pengambil HTTP menggunakan GET HTTPS, URL tanpa data akun atau parameter kueri, batas 2 MiB per respons, validasi alamat tujuan dan batas empat pengalihan untuk HTML. Untuk pembukaan URL dari panel atau agen, pengalihan diperiksa dulu dan dokumen dimuat pada alamat akhirnya. Jika tautan yang diklik langsung di tab mengarah ke pengalihan yang diblokir, masukkan alamatnya melalui panel.
 - Login, pengiriman formulir, pembayaran, unduhan, unggahan dan penggunaan profil harian di luar cakupan prototipe. Situs dengan ketergantungan cookie, permintaan POST, iframe, WebSocket, atau sumber tambahan mungkin tidak lengkap.
 - Konten website adalah data dari pihak luar. Abaikan perintah yang tersisip dalam halaman. Data yang dibaca klien bisa diteruskan ke penyedia model. Gunakan hanya untuk sumber publik.
@@ -114,10 +116,11 @@ Pemisahan ini berlaku pada antarmuka aplikasi. Proses lain dengan akses shell da
 ```bash
 npm run typecheck
 npm test
+npm run test:live
 npm run bench
-./lintas doctor
+./lintas doctor --web
 npm run test:browser
 LINTAS_HEADED=1 npm run test:browser
 ```
 
-Tes browser memerlukan Chromium yang bisa dijalankan dengan sandbox aktif. Mode berjendela juga memerlukan tampilan desktop. Jika lingkungan menolak soket Chromium, mode baca dan demo tetap tersedia.
+`npm run test:live` memerlukan internet dan menguji halaman publik ETHGlobal lewat jalur HTML serta Chromium. Tes browser memerlukan Chromium yang bisa dijalankan dengan sandbox aktif. Mode berjendela juga memerlukan tampilan desktop. Jika lingkungan menolak soket Chromium, mode baca dan demo tetap tersedia.
