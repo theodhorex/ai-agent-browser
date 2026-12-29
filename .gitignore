@@ -1,0 +1,22 @@
+# Local installs, temporary state, recordings and private data
+node_modules/
+*.log
+.env*
+.cache/
+artifacts/
+.runtime/
+playwright-report/
+test-results/
+*.har
+*.zip
+*.bundle
+*.pem
+
+# Machine-specific client registrations
+.mcp.json
+.codex/
+
+# Personal planning material and generated local results
+/Rencana-Browser-Lintas-Agen.html
+/docs/tes-lokal.txt
+/docs/ukur-lokal.json

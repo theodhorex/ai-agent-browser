@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$(readlink -f -- "$0")")"
+export LINTAS_RUNTIME="${LINTAS_RUNTIME:-$PWD/.runtime}"
+# Node may receive socket-backed stdio from a launcher. Keep MCP on plain pipes.
+if [[ -S /dev/stdin && "${1:-}" != read ]]; then exec < <(cat); fi
+if [[ -S /dev/stdout ]]; then exec > >(cat); fi
+if [[ -S /dev/stderr ]]; then exec 2> >(cat >&2); fi
+case "${1:-help}" in
+  app)
+    echo 'Lintas Browser · Memulai Chromium dan layanan MCP…'
+    if ./lintas start; then exit 0; else result=$?; fi
+    if [[ "$result" = 73 ]]; then
+      echo 'Lintas sudah berjalan. Lihat jendela Lintas yang terbuka.'
+      ./lintas status || true
+    else
+      echo "Lintas gagal dijalankan (kode $result)."
+    fi
+    if [[ -t 0 ]]; then read -r -p 'Tekan Enter untuk menutup.' || true; fi
+    exit "$result"
+    ;;
+  start|reader)
+    mkdir -p -- "$LINTAS_RUNTIME"
+    if [[ -L "$LINTAS_RUNTIME" || ! -O "$LINTAS_RUNTIME" || "$(stat -c %a -- "$LINTAS_RUNTIME")" != 700 ]]; then
+      echo "Direktori runtime wajib privat dengan mode 700." >&2; exit 1
+    fi
+    exec flock --verbose -E 73 -n -F "$LINTAS_RUNTIME/lock" node src/service.ts "$1"
+    ;;
+  mcp|cli|read|status) exec node src/client.ts "$@" ;;
+  codex) shift; exec codex -c "mcp_servers.lintas.command='$PWD/lintas'" -c "mcp_servers.lintas.args=['mcp','Codex']" "$@" ;;
+  claude)
+    shift
+    if [[ ! -f .mcp.json ]]; then
+      echo 'Daftarkan Lintas terlebih dahulu dengan ./lintas setup-claude.' >&2
+      exit 1
+    fi
+    exec claude "$@"
+    ;;
+  setup-claude)
+    node scripts/claude.ts
+    ;;
+  demo) exec node scripts/demo.ts ;;
+  doctor) shift; exec node scripts/doctor.ts "$@" ;;
+  install-desktop) exec node scripts/desktop-install.ts ;;
+  *) echo 'Lintas · riset web lokal
+  ./lintas demo          Uji dua klien MCP dengan data contoh, tanpa internet
+  ./lintas doctor [--web]  Uji panel dan Chromium, gunakan --web untuk menguji ETHGlobal
+  ./lintas install-desktop  Pasang ikon Lintas Browser di menu aplikasi Linux
+  ./lintas status        Tampilkan mode layanan yang sedang berjalan
+  ./lintas start         Buka panel Chromium, atau mode baca jika gagal
+  ./lintas reader        Mulai layanan tanpa Chromium
+  ./lintas read URL      Baca satu halaman publik dengan atau tanpa layanan
+  ./lintas cli [nama]    Gunakan JSON per baris lewat stdin
+  ./lintas codex         Buka Codex dengan konfigurasi Lintas untuk sesi ini
+  ./lintas setup-claude  Buat pengaturan Claude Code di proyek jika belum ada
+  ./lintas claude        Buka Claude Code di folder proyek
+  ./lintas mcp [nama]    Sambungkan klien MCP lewat stdio' ;;
+esac

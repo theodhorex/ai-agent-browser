@@ -1,0 +1,28 @@
+{
+  "name": "lintas-browser",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.12"
+  },
+  "scripts": {
+    "start": "./lintas start",
+    "test": "node --test --test-isolation=none tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "demo": "./lintas demo",
+    "bench": "node scripts/bench.ts",
+    "test:browser": "node --test --test-isolation=none tests/chromium.live.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.31.0",
+    "ipaddr.js": "1.9.1",
+    "parse5": "8.0.1",
+    "playwright-core": "1.65.2",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "5.9.3"
+  }
+}
