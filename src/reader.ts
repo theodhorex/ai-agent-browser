@@ -43,7 +43,7 @@ export function checked(raw: string, base?: string) {
   u.hash = '';
   return u;
 }
-export function bridgeTarget(raw: string, base?: string) {
+export function bridgeURL(raw: string, base?: string) {
   let u: URL;
   try {
     u = new URL(raw, base);
@@ -56,12 +56,19 @@ export function bridgeTarget(raw: string, base?: string) {
     u.password ||
     u.port ||
     isIP(u.hostname) ||
-    !hosts.has(u.hostname) ||
+    !u.hostname ||
     u.href.length > 1500
   ) {
+    throw new Fault('DENIED', 'Pakai URL HTTPS publik tanpa port atau kredensial.');
+  }
+  return u;
+}
+export function bridgeTarget(raw: string, base?: string) {
+  const u = bridgeURL(raw, base);
+  if (!isAllowedHost(u.hostname)) {
     throw new Fault(
       'DENIED',
-      'Pakai URL HTTPS dari allowed-hosts.json tanpa port atau kredensial.',
+      'Host tidak termasuk allowed-hosts.json atau kredensial Brave yang tersimpan.',
     );
   }
   return u;
@@ -213,6 +220,21 @@ export function linksOnPage(items: Link[], base: string, allowQuery = false) {
       continue;
     }
     if (found.size >= 24) break;
+  }
+  return [...found.values()];
+}
+export function bridgeLinkCandidates(items: Link[], base: string, limit = 300) {
+  const found = new Map<string, Link>();
+  for (const { label, url } of items) {
+    if (!label.trim() || !url || url.startsWith('#')) continue;
+    try {
+      const href = bridgeURL(url, base).href;
+      if (href !== base && !found.has(href))
+        found.set(href, { url: href, label: label.trim().slice(0, 100) });
+    } catch {
+      continue;
+    }
+    if (found.size >= limit) break;
   }
   return [...found.values()];
 }

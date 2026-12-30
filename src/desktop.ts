@@ -3,6 +3,7 @@ import {
   type Browser,
   type BrowserContext,
   type CDPSession,
+  type Locator,
   type Page,
 } from 'playwright-core';
 import {
@@ -18,7 +19,8 @@ import { randomUUID } from 'node:crypto';
 import { actions, demoURL, Fault, failure, type Action, type BridgeAction } from './common.ts';
 import type { Controller, Desktop } from './controller.ts';
 import {
-  bridgeTarget,
+  bridgeLinkCandidates,
+  bridgeURL,
   checked,
   isAllowedHost,
   publicHostname,
@@ -26,10 +28,16 @@ import {
   loadDocument,
   linksOnPage,
   type ElementInfo,
+  type Link,
   type Reading,
   type Resource,
 } from './reader.ts';
-import { BraveBridge, type CredentialProvider } from './brave.ts';
+import {
+  BraveBridge,
+  credentialOriginMatches,
+  sameCredentialHost,
+  type CredentialProvider,
+} from './brave.ts';
 import { humanAddress } from './address.ts';
 
 const panelURL = 'https://panel.lintas.invalid/';
@@ -143,7 +151,65 @@ type BridgeElement = {
   name: string;
   autocomplete: string;
 };
-type BridgeState = { ctx: BrowserContext; elements: Map<number, BridgeElement> };
+type BridgeControl = BridgeElement & { element: number };
+type BridgeState = {
+  ctx: BrowserContext;
+  elements: Map<number, BridgeElement>;
+  credentialHosts: Set<string>;
+};
+type LoginForm = {
+  userField?: BridgeControl;
+  passwordField?: BridgeControl;
+  submitButton?: BridgeControl;
+};
+function loginFormFor(state: BridgeState): LoginForm {
+  const controls: BridgeControl[] = [...state.elements.entries()].map(([element, target]) => ({
+    element,
+    ...target,
+  }));
+  const inputs = controls.filter(
+    (control) =>
+      control.tag === 'input' &&
+      !['hidden', 'submit', 'button', 'reset', 'file', 'checkbox', 'radio'].includes(control.type),
+  );
+  const passwordField = inputs.find((control) => control.type === 'password');
+  const textInputs = inputs.filter(
+    (control) =>
+      control.type !== 'password' && ['email', 'text', 'tel'].includes(control.type),
+  );
+  const scoredUsers = textInputs
+    .map((control) => {
+      let score = 0;
+      if (control.type === 'email') score += 5;
+      if (control.autocomplete.includes('username') || control.autocomplete.includes('email'))
+        score += 6;
+      if (/(e-?mail|username|user|login|akun|pengguna)/i.test(control.name || '')) score += 4;
+      if (/(e-?mail|username|user|login|akun|pengguna)/i.test(control.label)) score += 3;
+      if (control.type === 'text') score += 1;
+      if (control.type === 'tel') score -= 2;
+      return { control, score };
+    })
+    .sort((a, b) => b.score - a.score);
+  const userField =
+    scoredUsers.find((entry) => entry.score > 0)?.control ??
+    (textInputs.length === 1 ? textInputs[0] : undefined);
+  const buttons = controls.filter(
+    (control) =>
+      control.tag === 'button' ||
+      (control.tag === 'input' && ['submit', 'button'].includes(control.type)) ||
+      (control.type === 'button' && control.tag !== 'a'),
+  );
+  const social = /google|apple|github|facebook|twitter|discord|metamask|wallet|sso/i;
+  const submitButton =
+    buttons.find(
+      (control) =>
+        !social.test(control.label) &&
+        /^(log\s*-?\s*in|login|masuk|sign\s*-?\s*in|signin|submit|kirim)$/i.test(control.label),
+    ) ??
+    buttons.find((control) => control.type === 'submit' && !social.test(control.label)) ??
+    (passwordField ? undefined : buttons.find((control) => !social.test(control.label)));
+  return { userField, passwordField, submitButton };
+}
 export type BridgeRequest = {
   url: string;
   method: string;
@@ -272,15 +338,38 @@ export class Workspace implements Desktop {
       throw e;
     }
   }
-  #bridgeURLAllowed(raw: string) {
+  async #savedHosts() {
+    if (!this.#credentials.savedHosts) return [];
     try {
-      bridgeTarget(raw);
-      return true;
+      const hosts = await this.#credentials.savedHosts();
+      return hosts.map((host) => host.toLowerCase()).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+  #savedHostMatches(host: string, savedHosts: string[]) {
+    return savedHosts.some((origin) => sameCredentialHost(host, origin));
+  }
+  async #targetAllowed(target: URL, state?: BridgeState, savedHosts?: string[]) {
+    if (isAllowedHost(target.hostname) || state?.credentialHosts.has(target.hostname)) return true;
+    const saved = savedHosts ?? (await this.#savedHosts());
+    if (!this.#savedHostMatches(target.hostname, saved)) return false;
+    state?.credentialHosts.add(target.hostname);
+    return true;
+  }
+  async #rawBridgeAllowed(raw: string, state?: BridgeState) {
+    let target: URL;
+    try {
+      target = bridgeURL(raw);
     } catch {
       return false;
     }
+    return this.#targetAllowed(target, state);
   }
-  async #attachBridgePolicy(page: Page) {
+  async canBridge(raw: string) {
+    return this.#rawBridgeAllowed(raw);
+  }
+  async #attachBridgePolicy(page: Page, state: BridgeState) {
     // Chromium's Fetch domain pauses every request hop, including redirects.
     // Playwright route interception may skip the request after a server redirect.
     const cdp = await page.context().newCDPSession(page);
@@ -288,13 +377,18 @@ export class Workspace implements Desktop {
     const tree = await cdp.send('Page.getFrameTree');
     const mainFrameId = tree.frameTree.frame.id;
     cdp.on('Fetch.requestPaused', (event: PausedRequest) => {
-      void this.#bridgePause(cdp, event, mainFrameId);
+      void this.#bridgePause(cdp, event, mainFrameId, state);
     });
     await cdp.send('Fetch.enable', {
       patterns: [{ urlPattern: '*', requestStage: 'Request' }],
     });
   }
-  async #bridgePause(cdp: CDPSession, event: PausedRequest, mainFrameId: string) {
+  async #bridgePause(
+    cdp: CDPSession,
+    event: PausedRequest,
+    mainFrameId: string,
+    state: BridgeState,
+  ) {
     const actions: BridgeActions = {
       continue: async () => {
         await cdp.send('Fetch.continueRequest', { requestId: event.requestId });
@@ -346,9 +440,19 @@ export class Workspace implements Desktop {
       }
       if (target.protocol !== 'https:' || target.username || target.password || target.port)
         return await actions.abort();
-      if (isAllowedHost(target.hostname)) {
+      if (isAllowedHost(target.hostname) || state.credentialHosts.has(target.hostname)) {
         if (mainDocument && request.frameId !== mainFrameId) return await actions.abort();
         return await actions.continue();
+      }
+      if (mainDocument && request.frameId === mainFrameId && request.isNavigation) {
+        // A saved Brave login host is admitted for this session, including redirects.
+        try {
+          bridgeURL(raw);
+        } catch {
+          return await actions.abort();
+        }
+        if (await this.#targetAllowed(target, state)) return await actions.continue();
+        return await actions.abort();
       }
       // Third-party subresources may only be read with GET/HEAD from public
       // hosts. Documents, form posts and API writes stay inside the allowlist.
@@ -365,7 +469,8 @@ export class Workspace implements Desktop {
     }
   }
   async openBridge(id: string, url: string, signal: AbortSignal): Promise<Reading> {
-    const target = bridgeTarget(url).href;
+    const parsed = bridgeURL(url);
+    const target = parsed.href;
     signal.throwIfAborted();
     let tab = this.tabs.get(id);
     let state = this.#bridge.get(id);
@@ -374,12 +479,19 @@ export class Workspace implements Desktop {
       state = undefined;
     }
     if (tab && !state) throw new Fault('DENIED', 'Tab sesi ini bukan tab bridge.');
+    if (!(await this.#rawBridgeAllowed(target, state)))
+      throw new Fault(
+        'DENIED',
+        'Host tidak termasuk allowed-hosts.json atau kredensial Brave yang tersimpan.',
+      );
+    signal.throwIfAborted();
     if (!tab || !state) {
       const ctx = await this.#newBridgeContext();
       try {
         const page = await ctx.newPage();
-        await this.#attachBridgePolicy(page);
-        state = { ctx, elements: new Map() };
+        const created: BridgeState = { ctx, elements: new Map(), credentialHosts: new Set() };
+        await this.#attachBridgePolicy(page, created);
+        state = created;
         this.tabs.set(id, page);
         this.#bridge.set(id, state);
         ctx.on('page', (p) => {
@@ -398,24 +510,23 @@ export class Workspace implements Desktop {
         throw e;
       }
     }
+    if (!isAllowedHost(parsed.hostname)) state.credentialHosts.add(parsed.hostname);
     let previous: string | null = null;
     try {
-      previous = bridgeTarget(tab.url()).href;
+      const current = bridgeURL(tab.url());
+      if (await this.#rawBridgeAllowed(current.href, state)) previous = current.href;
     } catch {}
     try {
       await tab.goto(target, { waitUntil: 'domcontentloaded', timeout: 20000 });
       await tab.waitForLoadState('load', { timeout: 10000 }).catch(() => {});
     } catch (e) {
       if (signal.aborted) throw signal.reason;
-      if (previous && previous !== target)
-        await tab
-          .goto(previous, { waitUntil: 'domcontentloaded', timeout: 10000 })
-          .catch(() => {});
+      if (previous && previous !== target) await this.#restoreBridge(tab, previous);
       else if (!previous) await this.close(id).catch(() => {});
       if (e instanceof Error && e.name === 'TimeoutError') throw e;
       throw new Fault(
         'SOURCE_UNAVAILABLE',
-        'Navigasi bridge gagal. Periksa jaringan dan allowed-hosts.json.',
+        'Navigasi bridge gagal. Periksa jaringan dan izin host atau kredensial Brave.',
       );
     }
     signal.throwIfAborted();
@@ -515,8 +626,31 @@ export class Workspace implements Desktop {
     if (checked(tab.url()).href !== url) throw new Fault('STALE_PAGE', 'Halaman berubah.');
     return { ...data, url, mode: 'chromium', links: linksOnPage(data.links, url) };
   }
+  async #restoreBridge(tab: Page, previous: string) {
+    // A failed navigation can commit Chromium's error page just after goto rejects.
+    // Retry so that late error-page commit cannot interrupt the restoration.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await tab.goto(previous, { waitUntil: 'domcontentloaded', timeout: 10000 });
+        if (tab.url() === previous) return true;
+      } catch {}
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
+    }
+    return false;
+  }
+  async #bridgeCurrentURL(tab: Page, state: BridgeState) {
+    let target: URL;
+    try {
+      target = bridgeURL(tab.url());
+    } catch {
+      throw new Fault('DENIED', 'Halaman aktif bukan halaman bridge yang diizinkan.');
+    }
+    if (!(await this.#rawBridgeAllowed(target.href, state)))
+      throw new Fault('DENIED', 'Halaman aktif bukan halaman bridge yang diizinkan.');
+    return target;
+  }
   async #observeBridge(id: string, tab: Page, state: BridgeState): Promise<Reading> {
-    const url = bridgeTarget(tab.url()).href;
+    const url = (await this.#bridgeCurrentURL(tab, state)).href;
     const data = await tab.evaluate(() => {
       const clean = (value: string | null | undefined) =>
         (value || '').replace(/\s+/gu, ' ').trim().slice(0, 120);
@@ -693,7 +827,30 @@ export class Workspace implements Desktop {
         controls,
       };
     });
-    if (bridgeTarget(tab.url()).href !== url) throw new Fault('STALE_PAGE', 'Halaman berubah.');
+    let afterUrl: string | null = null;
+    try {
+      const after = bridgeURL(tab.url());
+      if (await this.#rawBridgeAllowed(after.href, state)) afterUrl = after.href;
+    } catch {}
+    if (afterUrl !== url) throw new Fault('STALE_PAGE', 'Halaman berubah.');
+    const savedHosts = await this.#savedHosts();
+    const links: Link[] = [];
+    for (const candidate of bridgeLinkCandidates(data.links, url)) {
+      let host: string;
+      try {
+        host = bridgeURL(candidate.url).hostname;
+      } catch {
+        continue;
+      }
+      if (
+        !isAllowedHost(host) &&
+        !state.credentialHosts.has(host) &&
+        !this.#savedHostMatches(host, savedHosts)
+      )
+        continue;
+      links.push(candidate);
+      if (links.length >= 24) break;
+    }
     const elements: ElementInfo[] = [];
     const map = new Map<number, BridgeElement>();
     data.controls.forEach((control, index) => {
@@ -721,7 +878,7 @@ export class Workspace implements Desktop {
       title: data.title,
       text: data.text,
       partial: data.partial,
-      links: linksOnPage(data.links, url, true),
+      links,
       mode: 'chromium',
       elements,
       url,
@@ -737,7 +894,8 @@ export class Workspace implements Desktop {
     signal.throwIfAborted();
     let previous: string | null = null;
     try {
-      previous = bridgeTarget(tab.url()).href;
+      const current = bridgeURL(tab.url());
+      if (await this.#rawBridgeAllowed(current.href, state)) previous = current.href;
     } catch {}
     const locator = tab.locator(target.selector).first();
     try {
@@ -771,17 +929,14 @@ export class Workspace implements Desktop {
       return await this.observe(id);
     } catch (e) {
       if (signal.aborted) throw signal.reason;
-      const allowedAfter = this.#bridgeURLAllowed(tab.url());
-      if (!allowedAfter && previous)
-        await tab
-          .goto(previous, { waitUntil: 'domcontentloaded', timeout: 10000 })
-          .catch(() => {});
+      const allowedAfter = await this.#rawBridgeAllowed(tab.url(), state);
+      if (!allowedAfter && previous) await this.#restoreBridge(tab, previous);
       if (e instanceof Fault && allowedAfter) throw e;
       throw new Fault(
         'FAILED',
         allowedAfter
           ? 'Aksi halaman gagal. Periksa sesi dan baca ulang halaman.'
-          : 'Navigasi ke host di luar daftar izin diblokir. Halaman sebelumnya dipulihkan.',
+          : 'Navigasi ke host tanpa izin atau kredensial Brave diblokir. Halaman sebelumnya dipulihkan.',
       );
     }
   }
@@ -790,8 +945,8 @@ export class Workspace implements Desktop {
     const state = this.#bridge.get(id);
     if (!tab || tab.isClosed() || !state)
       throw new Fault('NO_TAB', 'Buka halaman login terlebih dahulu.');
-    const url = bridgeTarget(tab.url()).href;
-    let previous: string | null = url;
+    const url = (await this.#bridgeCurrentURL(tab, state)).href;
+    const previous = url;
     signal.throwIfAborted();
     const credential = await this.#credentials.find(url);
     if (!credential) {
@@ -799,102 +954,79 @@ export class Workspace implements Desktop {
       throw new Fault('NO_CREDENTIAL', `Tidak ada kredensial Brave untuk ${host}.`);
     }
     signal.throwIfAborted();
-    const controls = [...state.elements.entries()].map(([element, target]) => ({
-      element,
-      ...target,
-    }));
-    const inputs = controls.filter(
-      (control) =>
-        control.tag === 'input' &&
-        !['hidden', 'submit', 'button', 'reset', 'file', 'checkbox', 'radio'].includes(
-          control.type,
-        ),
-    );
-    const passwordField = inputs.find((control) => control.type === 'password');
-    const textInputs = inputs.filter(
-      (control) =>
-        control.type !== 'password' && ['email', 'text', 'tel'].includes(control.type),
-    );
-    const scoredUsers = textInputs
-      .map((control) => {
-        let score = 0;
-        if (control.type === 'email') score += 5;
-        if (control.autocomplete.includes('username') || control.autocomplete.includes('email'))
-          score += 6;
-        if (/(e-?mail|username|user|login|akun|pengguna)/i.test(control.name || '')) score += 4;
-        if (/(e-?mail|username|user|login|akun|pengguna)/i.test(control.label)) score += 3;
-        if (control.type === 'text') score += 1;
-        if (control.type === 'tel') score -= 2;
-        return { control, score };
-      })
-      .sort((a, b) => b.score - a.score);
-    const userField =
-      scoredUsers.find((entry) => entry.score > 0)?.control ??
-      (textInputs.length === 1 ? textInputs[0] : undefined);
-    if (!passwordField && !userField)
-      throw new Fault('NO_FORM', 'Tidak menemukan formulir login di halaman ini.');
-    const buttons = controls.filter(
-      (control) =>
-        control.tag === 'button' ||
-        (control.tag === 'input' && ['submit', 'button'].includes(control.type)) ||
-        (control.type === 'button' && control.tag !== 'a'),
-    );
-    const social = /google|apple|github|facebook|twitter|discord|metamask|wallet|sso/i;
-    const submitButton =
-      buttons.find((control) => !social.test(control.label) && /^(log\s*-?\s*in|login|masuk|sign\s*-?\s*in|signin|submit|kirim)$/i.test(control.label)) ??
-      buttons.find((control) => control.type === 'submit' && !social.test(control.label)) ??
-      (passwordField ? undefined : buttons.find((control) => !social.test(control.label)));
     const username = credential.username;
     const password = credential.password;
     const filled: ('username' | 'password')[] = [];
     let submitted = false;
-    try {
-      if (passwordField && password) {
-        if (userField && username) {
-          await tab.locator(userField.selector).first().fill(username, { timeout: 6000 });
-          filled.push('username');
-        }
-        const passwordLocator = tab.locator(passwordField.selector).first();
-        await passwordLocator.fill(password, { timeout: 6000 });
-        filled.push('password');
-        if (submitButton) {
-          await tab.locator(submitButton.selector).first().click({ timeout: 8000 });
-          submitted = true;
-        } else {
-          await passwordLocator.press('Enter', { timeout: 6000 });
-          submitted = true;
-        }
-        signal.throwIfAborted();
-        await tab.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-      } else if (!passwordField && userField && username) {
-        const userLocator = tab.locator(userField.selector).first();
+    const submit = async (form: LoginForm, includeUser: boolean, includePassword: boolean) => {
+      let userLocator: Locator | undefined;
+      let passwordLocator: Locator | undefined;
+      if (includeUser && form.userField && username) {
+        userLocator = tab.locator(form.userField.selector).first();
         await userLocator.fill(username, { timeout: 6000 });
         filled.push('username');
-        if (submitButton) {
-          await tab.locator(submitButton.selector).first().click({ timeout: 6000 });
-          submitted = true;
-        } else {
-          await userLocator.press('Enter', { timeout: 6000 });
-          submitted = true;
-        }
+      }
+      if (includePassword && form.passwordField && password) {
+        passwordLocator = tab.locator(form.passwordField.selector).first();
+        await passwordLocator.fill(password, { timeout: 6000 });
+        filled.push('password');
+      }
+      const entry = passwordLocator ?? userLocator;
+      if (!entry) throw new Fault('NO_FORM', 'Tidak menemukan kolom login yang dapat diisi.');
+      if (form.submitButton) {
+        await tab.locator(form.submitButton.selector).first().click({ timeout: 8000 });
+      } else {
+        await entry.press('Enter', { timeout: 6000 });
+      }
+      submitted = true;
+      signal.throwIfAborted();
+      await tab.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+    };
+    const blockedMessage =
+      'Navigasi login ke host tanpa izin atau kredensial Brave diblokir. Halaman sebelumnya dipulihkan.';
+    try {
+      const first = loginFormFor(state);
+      if (first.passwordField && password) {
+        await submit(first, true, true);
+      } else if (!first.passwordField && first.userField && username) {
+        await submit(first, true, false);
         signal.throwIfAborted();
-        await tab.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+        await this.observe(id);
+        signal.throwIfAborted();
+        let next = loginFormFor(state);
+        if (!next.passwordField) {
+          const appeared = await tab
+            .locator('input[type="password"]')
+            .first()
+            .waitFor({ state: 'visible', timeout: 1200 })
+            .then(
+              () => true,
+              () => false,
+            );
+          if (appeared) {
+            await this.observe(id);
+            signal.throwIfAborted();
+            next = loginFormFor(state);
+          }
+        }
+        if (next.passwordField && password) {
+          const current = bridgeURL(tab.url());
+          if (credentialOriginMatches(current.hostname, credential.origin))
+            await submit(next, false, true);
+        }
       } else {
         throw new Fault('NO_FORM', 'Tidak menemukan kolom login yang dapat diisi.');
       }
     } catch (e) {
       if (signal.aborted) throw signal.reason;
-      const allowedAfter = this.#bridgeURLAllowed(tab.url());
-      if (!allowedAfter && previous)
-        await tab
-          .goto(previous, { waitUntil: 'domcontentloaded', timeout: 10000 })
-          .catch(() => {});
+      const allowedAfter = await this.#rawBridgeAllowed(tab.url(), state);
+      if (!allowedAfter && previous) await this.#restoreBridge(tab, previous);
       if (e instanceof Fault && allowedAfter) throw e;
       throw new Fault(
         'LOGIN_FAILED',
         allowedAfter
           ? 'Login Brave gagal diisi atau dikirim. Periksa halaman.'
-          : 'Navigasi login ke host di luar daftar izin diblokir. Halaman sebelumnya dipulihkan.',
+          : blockedMessage,
       );
     } finally {
       credential.password = '';
@@ -905,15 +1037,10 @@ export class Workspace implements Desktop {
       page = await this.observe(id);
     } catch (e) {
       if (e instanceof Fault) {
-        const allowedAfter = this.#bridgeURLAllowed(tab.url());
+        const allowedAfter = await this.#rawBridgeAllowed(tab.url(), state);
         if (!allowedAfter && previous) {
-          await tab
-            .goto(previous, { waitUntil: 'domcontentloaded', timeout: 10000 })
-            .catch(() => {});
-          throw new Fault(
-            'LOGIN_FAILED',
-            'Navigasi login ke host di luar daftar izin diblokir. Halaman sebelumnya dipulihkan.',
-          );
+          await this.#restoreBridge(tab, previous);
+          throw new Fault('LOGIN_FAILED', blockedMessage);
         }
         throw e;
       }

@@ -10,13 +10,14 @@ import {
   type BridgeAction,
   type Result,
 } from './common.ts';
-import { bridgeTarget, checked, read, type Reading } from './reader.ts';
+import { bridgeTarget, bridgeURL, checked, read, type Reading } from './reader.ts';
 
 export interface Desktop {
   open(id: string, url: string, signal: AbortSignal): Promise<Reading>;
   openBridge?(id: string, url: string, signal: AbortSignal): Promise<Reading>;
   act?(id: string, action: BridgeAction, signal: AbortSignal): Promise<Reading>;
   login?(id: string, signal: AbortSignal): Promise<Reading>;
+  canBridge?(url: string): Promise<boolean>;
   observe(id: string): Promise<Reading>;
   show(id: string): Promise<void>;
   close(id: string): Promise<void>;
@@ -67,6 +68,21 @@ export class Controller {
     if (s.mode !== 'bridge') return undefined;
     const host = s.page ? new URL(s.page.url).hostname : '';
     return { write: s.grants.write, credential: !!host && s.grants.credentialHosts.has(host) };
+  }
+  async #bridgeAllowed(desktop: Desktop, url: string) {
+    if (desktop.canBridge) return await desktop.canBridge(url);
+    try {
+      bridgeTarget(url);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  #bridgeDenied() {
+    return new Fault(
+      'DENIED',
+      'Host tidak termasuk allowed-hosts.json atau kredensial Brave yang tersimpan.',
+    );
   }
   async setEnabled(enabled: boolean, notify = true) {
     this.#enabled = enabled;
@@ -152,7 +168,7 @@ export class Controller {
         target = link.url;
       }
       const bridgeNav = s.mode === 'bridge' && (r.tool === 'page_open' || r.tool === 'page_follow');
-      if (target) target = bridgeNav ? bridgeTarget(target).href : checked(target).href;
+      if (target) target = bridgeNav ? bridgeURL(target).href : checked(target).href;
       const desktop = this.#desktop;
       if (mode === 'chromium' && !desktop)
         throw new Fault(
@@ -161,6 +177,8 @@ export class Controller {
         );
       if (bridgeNav && !desktop?.openBridge)
         throw new Fault('NO_BROWSER', 'Mode desktop tidak mendukung sesi bridge.');
+      if (bridgeNav && desktop && target && !(await this.#bridgeAllowed(desktop, target)))
+        throw this.#bridgeDenied();
       if (interactive || login) {
         if (!desktop?.act || !desktop?.login)
           throw new Fault('NO_BROWSER', 'Mode desktop tidak mendukung interaksi bridge.');
@@ -180,8 +198,11 @@ export class Controller {
           if (!s.page) throw new Fault('NO_TAB', 'Buka dan amati halaman login terlebih dahulu.');
           let host: string;
           try {
-            host = bridgeTarget(s.page.url).hostname;
-          } catch {
+            const active = bridgeURL(s.page.url);
+            if (!(await this.#bridgeAllowed(desktop, active.href))) throw this.#bridgeDenied();
+            host = active.hostname;
+          } catch (e) {
+            if (e instanceof Fault && e.code === 'DENIED') throw e;
             throw new Fault('DENIED', 'Halaman aktif bukan halaman bridge yang diizinkan.');
           }
           if (!s.grants.credentialHosts.has(host))
@@ -296,8 +317,12 @@ export class Controller {
         if (!s.page) throw new Fault('NO_TAB', 'Buka halaman login terlebih dahulu.');
         let host: string;
         try {
-          host = bridgeTarget(s.page.url).hostname;
-        } catch {
+          const active = bridgeURL(s.page.url);
+          if (this.#desktop && !(await this.#bridgeAllowed(this.#desktop, active.href)))
+            throw this.#bridgeDenied();
+          host = active.hostname;
+        } catch (e) {
+          if (e instanceof Fault && e.code === 'DENIED') throw e;
           throw new Fault('DENIED', 'Halaman aktif tidak diizinkan.');
         }
         s.grants.credentialHosts.add(host);

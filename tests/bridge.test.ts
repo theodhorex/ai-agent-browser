@@ -2,10 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Controller, type Desktop } from '../src/controller.ts';
-import type { Reading } from '../src/reader.ts';
+import { bridgeURL, isAllowedHost, type Reading } from '../src/reader.ts';
+import { sameCredentialHost } from '../src/brave.ts';
 import type { BridgeAction } from '../src/common.ts';
 
-function fakeDesktop() {
+function fakeDesktop(savedHosts: string[] = []) {
   const calls: unknown[] = [];
   let current: Reading = {
     url: 'about:blank',
@@ -21,6 +22,7 @@ function fakeDesktop() {
     text: 'Isi halaman uji tanpa rahasia.',
     links: [
       { label: 'Proyek', url: 'https://dorahacks.io/projects?tab=mine' },
+      { label: 'Akun', url: 'https://www.saved.test/akun' },
     ],
     mode: 'chromium',
     partial: false,
@@ -56,6 +58,16 @@ function fakeDesktop() {
           submitted: true,
         },
       };
+    },
+    async canBridge(raw) {
+      try {
+        const host = bridgeURL(raw).hostname;
+        return (
+          isAllowedHost(host) || savedHosts.some((origin) => sameCredentialHost(host, origin))
+        );
+      } catch {
+        return false;
+      }
     },
     async observe() {
       return current;
@@ -183,6 +195,53 @@ test('sesi bridge memvalidasi host, query, dan izin interaksi bertahap', async (
   assert.equal(result.code, 'NEEDS_APPROVAL');
   result = await agent('page_login', { id });
   assert.equal(result.code, 'NEEDS_APPROVAL');
+});
+
+test('sesi bridge menerima host kredensial dinamis dan varian www tanpa membuka host lain', async () => {
+  const { desktop, calls } = fakeDesktop(['saved.test']);
+  const c = new Controller(desktop);
+  const agent = peer(c);
+  const opened = await agent('session_open', { task: 'Bridge dinamis', mode: 'bridge' });
+  assert.equal(opened.ok, true);
+  const id = opened.id as string;
+
+  const saved = await agent('page_open', { id, url: 'https://saved.test/login' });
+  assert.equal(saved.ok, true);
+  assert.deepEqual((calls as unknown[][]).at(-1), [
+    'openBridge',
+    'https://saved.test/login',
+  ]);
+
+  const followed = await agent('page_follow', { id, revision: saved.revision, link: 2 });
+  assert.equal(followed.ok, true);
+  assert.deepEqual((calls as unknown[][]).at(-1), [
+    'openBridge',
+    'https://www.saved.test/akun',
+  ]);
+  assert.equal((await agent('page_open', { id, url: 'https://www.saved.test/' })).ok, true);
+
+  const rejected = [
+    await agent('page_open', { id, url: 'https://sub.saved.test/' }),
+    await agent('page_open', { id, url: 'https://unknown.test/' }),
+  ];
+  assert.deepEqual(
+    rejected.map((result) => result.code),
+    ['DENIED', 'DENIED'],
+  );
+  assert.equal(
+    (calls as unknown[][]).filter((call) => call[0] === 'openBridge').length,
+    3,
+  );
+
+  assert.equal((await agent('page_open', { id, url: 'https://saved.test/login' })).ok, true);
+  let result = await agent('page_login', { id });
+  assert.equal(result.code, 'NEEDS_APPROVAL');
+  const grant = await c.control(id, 'allowCredential');
+  assert.equal(grant.ok, true);
+  assert.deepEqual(grant.grants, { write: false, credential: true });
+  result = await agent('page_login', { id });
+  assert.equal(result.ok, true);
+  assert.deepEqual((calls as unknown[][]).at(-1), ['login']);
 });
 
 test('sesi read menolak alat bridge dan parameter URL', async () => {
