@@ -136,7 +136,7 @@ export async function resource(raw: string, signal: AbortSignal): Promise<Resour
         signal,
         family: dest.family,
         lookup: (_host, _options, done) => done(null, dest.address, dest.family),
-        headers: { 'user-agent': 'LintasBrowser/0.5 (public research)', 'accept-encoding': 'identity' },
+        headers: { 'user-agent': 'LintasBrowser/0.6 (public research)', 'accept-encoding': 'identity' },
       },
       (res) => {
         const status = res.statusCode ?? 0;
