@@ -480,8 +480,8 @@
         />
         <button class="primary" type="submit">Buka tab</button>
         <small id="domains"
-          >Ketik alamat atau kata kunci. Tab manual memakai profil Chromium ini; sesi agen tetap
-          dibatasi daftar izin.</small
+          >Ketik alamat atau kata kunci. Tab manual memakai profil Chromium ini; sesi agen dibatasi
+          daftar izin dan host login Brave yang tersimpan.</small
         >
       </form>
       <div id="notice" role="status"></div>
@@ -489,8 +489,9 @@
       <p id="note">
         Tab manual adalah tab Chromium biasa: login, formulir, unduhan, dan riwayat memakai profil
         browser ini. Saat kamu mengambil alih sesi agen, agen berhenti menerima hasil; tab agen
-        tetap berada di konteks terpisah. Sesi bridge memakai kredensial Brave hanya setelah kamu
-        menekan izin untuk host aktif dan izin interaksi; password tidak pernah ditampilkan atau
+        tetap berada di konteks terpisah. Sesi bridge dapat membuka allowed-hosts.json serta host
+        yang punya login tersimpan di Brave (persis atau varian www); login dan interaksi baru
+        berjalan setelah kamu menekan izin untuk host aktif. Password tidak pernah ditampilkan atau
         disimpan Lintas. Jangan masukkan data pribadi ke tugas agen.
       </p>
       <footer>
