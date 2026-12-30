@@ -1,4 +1,10 @@
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type CDPSession,
+  type Page,
+} from 'playwright-core';
 import {
   chmodSync,
   existsSync,
@@ -9,16 +15,21 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { actions, demoURL, Fault, failure, type Action } from './common.ts';
+import { actions, demoURL, Fault, failure, type Action, type BridgeAction } from './common.ts';
 import type { Controller, Desktop } from './controller.ts';
 import {
+  bridgeTarget,
   checked,
+  isAllowedHost,
+  publicHostname,
   resource,
   loadDocument,
   linksOnPage,
+  type ElementInfo,
   type Reading,
   type Resource,
 } from './reader.ts';
+import { BraveBridge, type CredentialProvider } from './brave.ts';
 import { humanAddress } from './address.ts';
 
 const panelURL = 'https://panel.lintas.invalid/';
@@ -124,6 +135,55 @@ export async function launchProfile(profile = profileDirectory(), headless = fal
   return context;
 }
 
+type BridgeElement = {
+  selector: string;
+  tag: string;
+  type: string;
+  label: string;
+  name: string;
+  autocomplete: string;
+};
+type BridgeState = { ctx: BrowserContext; elements: Map<number, BridgeElement> };
+export type BridgeRequest = {
+  url: string;
+  method: string;
+  resourceType: string;
+  isNavigation: boolean;
+  frameId: string;
+  mainFrameId: string;
+  headers: Record<string, string>;
+  postData: string;
+};
+export type BridgeResponse = {
+  status?: number;
+  headers?: Record<string, string>;
+  body?: string;
+};
+export type BridgeActions = {
+  continue(): Promise<void>;
+  abort(): Promise<void>;
+  fulfill(response?: BridgeResponse): Promise<void>;
+};
+export type BridgeIntercept = (
+  request: BridgeRequest,
+  actions: BridgeActions,
+) => boolean | Promise<boolean>;
+export type WorkspaceOptions = {
+  credentials?: CredentialProvider;
+  bridgeIntercept?: BridgeIntercept;
+};
+type PausedRequest = {
+  requestId: string;
+  resourceType: string;
+  frameId?: string;
+  request: {
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    postData?: string;
+  };
+};
+
 export class Workspace implements Desktop {
   browser: Browser;
   tabs = new Map<string, Page>();
@@ -134,9 +194,14 @@ export class Workspace implements Desktop {
   #human?: BrowserContext;
   #panel?: Page;
   #panelRouted = new WeakSet<BrowserContext>();
-  constructor(browser: Browser, human?: BrowserContext) {
+  #bridge = new Map<string, BridgeState>();
+  #credentials: CredentialProvider;
+  #bridgeIntercept?: WorkspaceOptions['bridgeIntercept'];
+  constructor(browser: Browser, human?: BrowserContext, options: WorkspaceOptions = {}) {
     this.browser = browser;
     this.#human = human;
+    this.#credentials = options.credentials ?? new BraveBridge();
+    this.#bridgeIntercept = options.bridgeIntercept;
   }
   get humanPages() {
     return this.#human?.pages().filter((p) => !p.isClosed()) ?? [];
@@ -192,7 +257,172 @@ export class Workspace implements Desktop {
       }
     });
   }
+  async #newBridgeContext() {
+    const ctx = await this.browser.newContext({
+      serviceWorkers: 'block',
+      acceptDownloads: false,
+      viewport: null,
+      permissions: [],
+    });
+    try {
+      await ctx.routeWebSocket('**/*', (socket) => socket.close());
+      return ctx;
+    } catch (e) {
+      await ctx.close().catch(() => {});
+      throw e;
+    }
+  }
+  #bridgeURLAllowed(raw: string) {
+    try {
+      bridgeTarget(raw);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async #attachBridgePolicy(page: Page) {
+    // Chromium's Fetch domain pauses every request hop, including redirects.
+    // Playwright route interception may skip the request after a server redirect.
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Page.enable');
+    const tree = await cdp.send('Page.getFrameTree');
+    const mainFrameId = tree.frameTree.frame.id;
+    cdp.on('Fetch.requestPaused', (event: PausedRequest) => {
+      void this.#bridgePause(cdp, event, mainFrameId);
+    });
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+    });
+  }
+  async #bridgePause(cdp: CDPSession, event: PausedRequest, mainFrameId: string) {
+    const actions: BridgeActions = {
+      continue: async () => {
+        await cdp.send('Fetch.continueRequest', { requestId: event.requestId });
+      },
+      abort: async () => {
+        await cdp.send('Fetch.failRequest', {
+          requestId: event.requestId,
+          errorReason: 'BlockedByClient',
+        });
+      },
+      fulfill: async (response = {}) => {
+        const headers = response.headers ?? {};
+        const responseHeaders = Object.entries(headers).map(([name, value]) => ({ name, value }));
+        const body = response.body ?? '';
+        if (body && !Object.keys(headers).some((name) => name.toLowerCase() === 'content-type')) {
+          responseHeaders.push({ name: 'content-type', value: 'text/html; charset=utf-8' });
+        }
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: event.requestId,
+          responseCode: response.status ?? 200,
+          responseHeaders,
+          ...(body ? { body: Buffer.from(body, 'utf8').toString('base64') } : {}),
+        });
+      },
+    };
+    try {
+      const request: BridgeRequest = {
+        url: event.request.url,
+        method: event.request.method,
+        resourceType: event.resourceType,
+        isNavigation: event.resourceType === 'Document',
+        frameId: event.frameId ?? '',
+        mainFrameId,
+        headers: event.request.headers ?? {},
+        postData: event.request.postData ?? '',
+      };
+      if (this.#bridgeIntercept && (await this.#bridgeIntercept(request, actions))) return;
+      const raw = request.url;
+      const mainDocument = request.resourceType === 'Document';
+      if (/^(data|blob|about):/i.test(raw)) {
+        if (mainDocument || request.isNavigation) return await actions.abort();
+        return await actions.continue();
+      }
+      let target: URL;
+      try {
+        target = new URL(raw);
+      } catch {
+        return await actions.abort();
+      }
+      if (target.protocol !== 'https:' || target.username || target.password || target.port)
+        return await actions.abort();
+      if (isAllowedHost(target.hostname)) {
+        if (mainDocument && request.frameId !== mainFrameId) return await actions.abort();
+        return await actions.continue();
+      }
+      // Third-party subresources may only be read with GET/HEAD from public
+      // hosts. Documents, form posts and API writes stay inside the allowlist.
+      if (
+        mainDocument ||
+        request.isNavigation ||
+        !['GET', 'HEAD'].includes(request.method)
+      )
+        return await actions.abort();
+      if (!(await publicHostname(target.hostname))) return await actions.abort();
+      return await actions.continue();
+    } catch {
+      await actions.abort().catch(() => {});
+    }
+  }
+  async openBridge(id: string, url: string, signal: AbortSignal): Promise<Reading> {
+    const target = bridgeTarget(url).href;
+    signal.throwIfAborted();
+    let tab = this.tabs.get(id);
+    let state = this.#bridge.get(id);
+    if (tab?.isClosed()) {
+      this.tabs.delete(id);
+      state = undefined;
+    }
+    if (tab && !state) throw new Fault('DENIED', 'Tab sesi ini bukan tab bridge.');
+    if (!tab || !state) {
+      const ctx = await this.#newBridgeContext();
+      try {
+        const page = await ctx.newPage();
+        await this.#attachBridgePolicy(page);
+        state = { ctx, elements: new Map() };
+        this.tabs.set(id, page);
+        this.#bridge.set(id, state);
+        ctx.on('page', (p) => {
+          if (p !== page) void p.close().catch(() => {});
+        });
+        page.once('close', () => {
+          if (this.tabs.get(id) === page) {
+            this.tabs.delete(id);
+            if (this.#bridge.get(id) === state) this.#bridge.delete(id);
+            void ctx.close().catch(() => {});
+          }
+        });
+        tab = page;
+      } catch (e) {
+        await ctx.close().catch(() => {});
+        throw e;
+      }
+    }
+    let previous: string | null = null;
+    try {
+      previous = bridgeTarget(tab.url()).href;
+    } catch {}
+    try {
+      await tab.goto(target, { waitUntil: 'domcontentloaded', timeout: 20000 });
+      await tab.waitForLoadState('load', { timeout: 10000 }).catch(() => {});
+    } catch (e) {
+      if (signal.aborted) throw signal.reason;
+      if (previous && previous !== target)
+        await tab
+          .goto(previous, { waitUntil: 'domcontentloaded', timeout: 10000 })
+          .catch(() => {});
+      else if (!previous) await this.close(id).catch(() => {});
+      if (e instanceof Error && e.name === 'TimeoutError') throw e;
+      throw new Fault(
+        'SOURCE_UNAVAILABLE',
+        'Navigasi bridge gagal. Periksa jaringan dan allowed-hosts.json.',
+      );
+    }
+    signal.throwIfAborted();
+    return this.observe(id);
+  }
   async open(id: string, url: string, signal: AbortSignal): Promise<Reading> {
+    if (this.#bridge.has(id)) throw new Fault('DENIED', 'Gunakan openBridge untuk sesi bridge.');
     const doc = await loadDocument(url, signal);
     signal.throwIfAborted();
     let tab = this.tabs.get(id);
@@ -261,6 +491,8 @@ export class Workspace implements Desktop {
   async observe(id: string): Promise<Reading> {
     const tab = this.tabs.get(id);
     if (!tab || tab.isClosed()) throw new Fault('NO_TAB', 'Buka halaman terlebih dahulu.');
+    const bridge = this.#bridge.get(id);
+    if (bridge && bridge.ctx === tab.context()) return this.#observeBridge(id, tab, bridge);
     const url = checked(tab.url()).href;
     const data = await tab.evaluate(() => {
       const body = document.body.cloneNode(true) as HTMLElement;
@@ -283,6 +515,415 @@ export class Workspace implements Desktop {
     if (checked(tab.url()).href !== url) throw new Fault('STALE_PAGE', 'Halaman berubah.');
     return { ...data, url, mode: 'chromium', links: linksOnPage(data.links, url) };
   }
+  async #observeBridge(id: string, tab: Page, state: BridgeState): Promise<Reading> {
+    const url = bridgeTarget(tab.url()).href;
+    const data = await tab.evaluate(() => {
+      const clean = (value: string | null | undefined) =>
+        (value || '').replace(/\s+/gu, ' ').trim().slice(0, 120);
+      const visible = (el: Element) => {
+        const style = getComputedStyle(el);
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          Number(style.opacity) === 0
+        )
+          return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const selectorFor = (el: Element) => {
+        if (el.id) {
+          const direct = '#' + CSS.escape(el.id);
+          try {
+            if (document.querySelectorAll(direct).length === 1) return direct;
+          } catch {}
+        }
+        const parts: string[] = [];
+        let current: Element | null = el;
+        while (current && current !== document.documentElement) {
+          if (current.id) {
+            const direct = '#' + CSS.escape(current.id);
+            try {
+              if (document.querySelectorAll(direct).length === 1) {
+                parts.unshift(direct);
+                break;
+              }
+            } catch {}
+          }
+          const tag = current.tagName.toLowerCase();
+          const parent: Element | null = current.parentElement;
+          if (!parent) {
+            parts.unshift(tag);
+            break;
+          }
+          const siblings = Array.from(parent.children).filter(
+            (child) => child.tagName === current!.tagName,
+          );
+          if (siblings.length === 1) parts.unshift(tag);
+          else parts.unshift(`${tag}:nth-of-type(${siblings.indexOf(current) + 1})`);
+          current = parent;
+        }
+        return parts.join(' > ');
+      };
+      const labelFor = (el: Element) => {
+        const aria = clean(el.getAttribute('aria-label'));
+        if (aria) return aria;
+        const labelledby = el.getAttribute('aria-labelledby');
+        if (labelledby) {
+          const joined = labelledby
+            .split(/\s+/)
+            .map((name) => document.getElementById(name)?.textContent || '')
+            .join(' ');
+          const value = clean(joined);
+          if (value) return value;
+        }
+        if (el.id) {
+          try {
+            const label = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+            const value = clean(label?.textContent);
+            if (value) return value;
+          } catch {}
+        }
+        const wrapping = el.closest('label');
+        if (wrapping) {
+          const value = clean(wrapping.textContent);
+          if (value) return value;
+        }
+        const tag = el.tagName.toLowerCase();
+        const type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+        if (tag === 'input' && ['submit', 'button', 'reset'].includes(type)) {
+          const value = clean(el.getAttribute('value'));
+          if (value) return value;
+        }
+        if (tag === 'button' || tag === 'a') {
+          const value = clean(el.textContent) || clean(el.getAttribute('title'));
+          if (value) return value;
+        }
+        if (tag === 'select') {
+          const selected = (el as HTMLSelectElement).selectedOptions[0]?.textContent;
+          const value =
+            clean(el.getAttribute('name')) || clean(selected) || clean(el.getAttribute('title'));
+          if (value) return value;
+        }
+        const value =
+          clean(el.getAttribute('placeholder')) ||
+          clean(el.getAttribute('title')) ||
+          clean(el.getAttribute('name'));
+        if (value) return value;
+        if (tag === 'input' && ['checkbox', 'radio'].includes(type)) return type;
+        return tag;
+      };
+      const controls: {
+        selector: string;
+        tag: string;
+        type: string;
+        label: string;
+        name: string;
+        autocomplete: string;
+        options?: string[];
+        checked?: boolean;
+      }[] = [];
+      const nodes = Array.from(
+        document.querySelectorAll(
+          'a[href],button,input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[contenteditable="true"]',
+        ),
+      );
+      for (const el of nodes) {
+        if (controls.length >= 80) break;
+        if (!visible(el)) continue;
+        if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') continue;
+        const nested = el.parentElement?.closest('button,a,[role="button"],[role="link"]');
+        if (nested && nested !== el) continue;
+        const tag = el.tagName.toLowerCase();
+        let type = tag;
+        if (tag === 'input') type = (el.getAttribute('type') || 'text').toLowerCase();
+        else if (tag === 'button') type = (el as HTMLButtonElement).type || 'button';
+        else if (tag === 'a') type = 'link';
+        else if (tag === 'select') type = 'select';
+        else if (tag === 'textarea') type = 'textarea';
+        else if (el.getAttribute('role')) type = el.getAttribute('role')!.toLowerCase();
+        else if (el.getAttribute('contenteditable') === 'true') type = 'contenteditable';
+        const info: {
+          selector: string;
+          tag: string;
+          type: string;
+          label: string;
+          name: string;
+          autocomplete: string;
+          options?: string[];
+          checked?: boolean;
+        } = {
+          selector: selectorFor(el),
+          tag,
+          type,
+          label: labelFor(el),
+          name: clean(el.getAttribute('name')).toLowerCase(),
+          autocomplete: clean(el.getAttribute('autocomplete')).toLowerCase(),
+        };
+        if (tag === 'select') {
+          info.options = Array.from((el as HTMLSelectElement).options)
+            .slice(0, 30)
+            .map((option) => clean(option.label || option.textContent || option.value).slice(0, 80));
+        }
+        if (tag === 'input' && (type === 'checkbox' || type === 'radio'))
+          info.checked = (el as HTMLInputElement).checked;
+        controls.push(info);
+      }
+      const links = Array.from(document.querySelectorAll('a[href]'))
+        .slice(0, 300)
+        .map((node) => ({
+          url: node.getAttribute('href') || '',
+          label:
+            clean(node.getAttribute('aria-label')) ||
+            clean(node.textContent) ||
+            clean(node.getAttribute('title')),
+        }));
+      const body = document.body.cloneNode(true) as HTMLElement;
+      body
+        .querySelectorAll(
+          'script,style,template,iframe,noscript,input,textarea,select,option,[hidden],[aria-hidden=true]',
+        )
+        .forEach((node) => node.remove());
+      const text = (body.textContent || '').replace(/\s+/gu, ' ').trim();
+      return {
+        title: document.title.slice(0, 200),
+        text: text.slice(0, 6000),
+        partial: text.length < 80 || text.length > 6000,
+        links,
+        controls,
+      };
+    });
+    if (bridgeTarget(tab.url()).href !== url) throw new Fault('STALE_PAGE', 'Halaman berubah.');
+    const elements: ElementInfo[] = [];
+    const map = new Map<number, BridgeElement>();
+    data.controls.forEach((control, index) => {
+      const element = index + 1;
+      map.set(element, {
+        selector: control.selector,
+        tag: control.tag,
+        type: control.type,
+        label: control.label,
+        name: control.name,
+        autocomplete: control.autocomplete,
+      });
+      const info: ElementInfo = {
+        element,
+        tag: control.tag,
+        type: control.type,
+        label: control.label,
+      };
+      if (control.options) info.options = control.options;
+      if (control.checked !== undefined) info.checked = control.checked;
+      elements.push(info);
+    });
+    state.elements = map;
+    return {
+      title: data.title,
+      text: data.text,
+      partial: data.partial,
+      links: linksOnPage(data.links, url, true),
+      mode: 'chromium',
+      elements,
+      url,
+    };
+  }
+  async act(id: string, action: BridgeAction, signal: AbortSignal): Promise<Reading> {
+    const tab = this.tabs.get(id);
+    const state = this.#bridge.get(id);
+    if (!tab || tab.isClosed() || !state)
+      throw new Fault('NO_TAB', 'Buka halaman bridge terlebih dahulu.');
+    const target = state.elements.get(action.element);
+    if (!target) throw new Fault('STALE_PAGE', 'Baca ulang halaman dan pilih elemen baru.');
+    signal.throwIfAborted();
+    let previous: string | null = null;
+    try {
+      previous = bridgeTarget(tab.url()).href;
+    } catch {}
+    const locator = tab.locator(target.selector).first();
+    try {
+      if (action.kind === 'fill') {
+        if (target.tag === 'select' || target.tag === 'a' || target.tag === 'button')
+          throw new Fault('INVALID', 'Elemen ini tidak dapat diisi teks.');
+        if (target.tag === 'input' && target.type === 'password')
+          throw new Fault('DENIED', 'Gunakan page_login untuk kolom sandi.');
+        if (
+          target.tag === 'input' &&
+          ['checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'hidden'].includes(target.type)
+        )
+          throw new Fault('INVALID', 'Elemen ini tidak dapat diisi teks.');
+        await locator.fill(action.value ?? '', { timeout: 6000 });
+      } else if (action.kind === 'select') {
+        if (target.tag !== 'select') throw new Fault('INVALID', 'Elemen bukan pilihan select.');
+        const value = action.value ?? '';
+        try {
+          await locator.selectOption({ label: value }, { timeout: 6000 });
+        } catch {
+          await locator.selectOption(value, { timeout: 6000 });
+        }
+      } else if (action.kind === 'click') {
+        await locator.click({ timeout: 8000 });
+      } else {
+        throw new Fault('INVALID', 'Aksi tidak dikenal.');
+      }
+      signal.throwIfAborted();
+      await tab.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+      signal.throwIfAborted();
+      return await this.observe(id);
+    } catch (e) {
+      if (signal.aborted) throw signal.reason;
+      const allowedAfter = this.#bridgeURLAllowed(tab.url());
+      if (!allowedAfter && previous)
+        await tab
+          .goto(previous, { waitUntil: 'domcontentloaded', timeout: 10000 })
+          .catch(() => {});
+      if (e instanceof Fault && allowedAfter) throw e;
+      throw new Fault(
+        'FAILED',
+        allowedAfter
+          ? 'Aksi halaman gagal. Periksa sesi dan baca ulang halaman.'
+          : 'Navigasi ke host di luar daftar izin diblokir. Halaman sebelumnya dipulihkan.',
+      );
+    }
+  }
+  async login(id: string, signal: AbortSignal): Promise<Reading> {
+    const tab = this.tabs.get(id);
+    const state = this.#bridge.get(id);
+    if (!tab || tab.isClosed() || !state)
+      throw new Fault('NO_TAB', 'Buka halaman login terlebih dahulu.');
+    const url = bridgeTarget(tab.url()).href;
+    let previous: string | null = url;
+    signal.throwIfAborted();
+    const credential = await this.#credentials.find(url);
+    if (!credential) {
+      const host = new URL(url).hostname;
+      throw new Fault('NO_CREDENTIAL', `Tidak ada kredensial Brave untuk ${host}.`);
+    }
+    signal.throwIfAborted();
+    const controls = [...state.elements.entries()].map(([element, target]) => ({
+      element,
+      ...target,
+    }));
+    const inputs = controls.filter(
+      (control) =>
+        control.tag === 'input' &&
+        !['hidden', 'submit', 'button', 'reset', 'file', 'checkbox', 'radio'].includes(
+          control.type,
+        ),
+    );
+    const passwordField = inputs.find((control) => control.type === 'password');
+    const textInputs = inputs.filter(
+      (control) =>
+        control.type !== 'password' && ['email', 'text', 'tel'].includes(control.type),
+    );
+    const scoredUsers = textInputs
+      .map((control) => {
+        let score = 0;
+        if (control.type === 'email') score += 5;
+        if (control.autocomplete.includes('username') || control.autocomplete.includes('email'))
+          score += 6;
+        if (/(e-?mail|username|user|login|akun|pengguna)/i.test(control.name || '')) score += 4;
+        if (/(e-?mail|username|user|login|akun|pengguna)/i.test(control.label)) score += 3;
+        if (control.type === 'text') score += 1;
+        if (control.type === 'tel') score -= 2;
+        return { control, score };
+      })
+      .sort((a, b) => b.score - a.score);
+    const userField =
+      scoredUsers.find((entry) => entry.score > 0)?.control ??
+      (textInputs.length === 1 ? textInputs[0] : undefined);
+    if (!passwordField && !userField)
+      throw new Fault('NO_FORM', 'Tidak menemukan formulir login di halaman ini.');
+    const buttons = controls.filter(
+      (control) =>
+        control.tag === 'button' ||
+        (control.tag === 'input' && ['submit', 'button'].includes(control.type)) ||
+        (control.type === 'button' && control.tag !== 'a'),
+    );
+    const social = /google|apple|github|facebook|twitter|discord|metamask|wallet|sso/i;
+    const submitButton =
+      buttons.find((control) => !social.test(control.label) && /^(log\s*-?\s*in|login|masuk|sign\s*-?\s*in|signin|submit|kirim)$/i.test(control.label)) ??
+      buttons.find((control) => control.type === 'submit' && !social.test(control.label)) ??
+      (passwordField ? undefined : buttons.find((control) => !social.test(control.label)));
+    const username = credential.username;
+    const password = credential.password;
+    const filled: ('username' | 'password')[] = [];
+    let submitted = false;
+    try {
+      if (passwordField && password) {
+        if (userField && username) {
+          await tab.locator(userField.selector).first().fill(username, { timeout: 6000 });
+          filled.push('username');
+        }
+        const passwordLocator = tab.locator(passwordField.selector).first();
+        await passwordLocator.fill(password, { timeout: 6000 });
+        filled.push('password');
+        if (submitButton) {
+          await tab.locator(submitButton.selector).first().click({ timeout: 8000 });
+          submitted = true;
+        } else {
+          await passwordLocator.press('Enter', { timeout: 6000 });
+          submitted = true;
+        }
+        signal.throwIfAborted();
+        await tab.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+      } else if (!passwordField && userField && username) {
+        const userLocator = tab.locator(userField.selector).first();
+        await userLocator.fill(username, { timeout: 6000 });
+        filled.push('username');
+        if (submitButton) {
+          await tab.locator(submitButton.selector).first().click({ timeout: 6000 });
+          submitted = true;
+        } else {
+          await userLocator.press('Enter', { timeout: 6000 });
+          submitted = true;
+        }
+        signal.throwIfAborted();
+        await tab.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+      } else {
+        throw new Fault('NO_FORM', 'Tidak menemukan kolom login yang dapat diisi.');
+      }
+    } catch (e) {
+      if (signal.aborted) throw signal.reason;
+      const allowedAfter = this.#bridgeURLAllowed(tab.url());
+      if (!allowedAfter && previous)
+        await tab
+          .goto(previous, { waitUntil: 'domcontentloaded', timeout: 10000 })
+          .catch(() => {});
+      if (e instanceof Fault && allowedAfter) throw e;
+      throw new Fault(
+        'LOGIN_FAILED',
+        allowedAfter
+          ? 'Login Brave gagal diisi atau dikirim. Periksa halaman.'
+          : 'Navigasi login ke host di luar daftar izin diblokir. Halaman sebelumnya dipulihkan.',
+      );
+    } finally {
+      credential.password = '';
+    }
+    signal.throwIfAborted();
+    let page: Reading;
+    try {
+      page = await this.observe(id);
+    } catch (e) {
+      if (e instanceof Fault) {
+        const allowedAfter = this.#bridgeURLAllowed(tab.url());
+        if (!allowedAfter && previous) {
+          await tab
+            .goto(previous, { waitUntil: 'domcontentloaded', timeout: 10000 })
+            .catch(() => {});
+          throw new Fault(
+            'LOGIN_FAILED',
+            'Navigasi login ke host di luar daftar izin diblokir. Halaman sebelumnya dipulihkan.',
+          );
+        }
+        throw e;
+      }
+      throw new Fault('LOGIN_FAILED', 'Hasil login tidak dapat dibaca.');
+    }
+    return {
+      ...page,
+      login: { source: 'brave', profile: credential.profile, filled, submitted },
+    };
+  }
   async show(id: string) {
     const tab = this.tabs.get(id);
     if (!tab) throw new Fault('NO_TAB', 'Tab belum dibuka.');
@@ -291,6 +932,7 @@ export class Workspace implements Desktop {
   async close(id: string) {
     const tab = this.tabs.get(id);
     this.tabs.delete(id);
+    this.#bridge.delete(id);
     await tab
       ?.context()
       .close()

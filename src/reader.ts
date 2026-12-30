@@ -43,6 +43,50 @@ export function checked(raw: string, base?: string) {
   u.hash = '';
   return u;
 }
+export function bridgeTarget(raw: string, base?: string) {
+  let u: URL;
+  try {
+    u = new URL(raw, base);
+  } catch {
+    throw new Fault('DENIED', 'Alamat tidak valid.');
+  }
+  if (
+    u.protocol !== 'https:' ||
+    u.username ||
+    u.password ||
+    u.port ||
+    isIP(u.hostname) ||
+    !hosts.has(u.hostname) ||
+    u.href.length > 1500
+  ) {
+    throw new Fault(
+      'DENIED',
+      'Pakai URL HTTPS dari allowed-hosts.json tanpa port atau kredensial.',
+    );
+  }
+  return u;
+}
+export function isAllowedHost(hostname: string) {
+  return hosts.has(hostname.toLowerCase());
+}
+const hostChecks = new Map<string, Promise<boolean>>();
+export async function publicHostname(hostname: string) {
+  const host = hostname.toLowerCase();
+  if (!host || isIP(host) || host.length > 253) return false;
+  let check = hostChecks.get(host);
+  if (!check) {
+    check = Promise.race([
+      lookup(host, { all: true }).then((addresses) => {
+        pickPublicDestination(addresses);
+        return true;
+      }),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2500)),
+    ]).catch(() => false);
+    if (hostChecks.size > 200) hostChecks.clear();
+    hostChecks.set(host, check);
+  }
+  return check;
+}
 export function publicAddress(ip: string) {
   if (!isIP(ip) || ip.includes('%') || /^198\.(18|19)\./.test(ip)) return false;
   const a = ipaddr.parse(ip);
@@ -85,7 +129,7 @@ export async function resource(raw: string, signal: AbortSignal): Promise<Resour
         signal,
         family: dest.family,
         lookup: (_host, _options, done) => done(null, dest.address, dest.family),
-        headers: { 'user-agent': 'LintasBrowser/0.4 (public research)', 'accept-encoding': 'identity' },
+        headers: { 'user-agent': 'LintasBrowser/0.5 (public research)', 'accept-encoding': 'identity' },
       },
       (res) => {
         const status = res.statusCode ?? 0;
@@ -132,6 +176,20 @@ export async function resource(raw: string, signal: AbortSignal): Promise<Resour
 }
 
 export type Link = { label: string; url: string };
+export type ElementInfo = {
+  element: number;
+  tag: string;
+  type: string;
+  label: string;
+  options?: string[];
+  checked?: boolean;
+};
+export type LoginInfo = {
+  source: 'brave';
+  profile: string;
+  filled: ('username' | 'password')[];
+  submitted: boolean;
+};
 export type Reading = {
   url: string;
   title: string;
@@ -139,13 +197,16 @@ export type Reading = {
   links: Link[];
   mode: 'html' | 'chromium';
   partial: boolean;
+  elements?: ElementInfo[];
+  login?: LoginInfo;
 };
-export function linksOnPage(items: Link[], base: string) {
+export function linksOnPage(items: Link[], base: string, allowQuery = false) {
+  const validate = allowQuery ? bridgeTarget : checked;
   const found = new Map<string, Link>();
   for (const { label, url } of items) {
     if (!label.trim() || !url || url.startsWith('#')) continue;
     try {
-      const href = checked(url, base).href;
+      const href = validate(url, base).href;
       if (href !== base && !found.has(href))
         found.set(href, { url: href, label: label.trim().slice(0, 100) });
     } catch {

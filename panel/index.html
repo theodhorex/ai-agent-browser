@@ -276,6 +276,14 @@
       .human .tag {
         color: var(--amber);
       }
+      .grant {
+        display: inline-flex;
+        align-items: center;
+        min-height: 36px;
+        color: #0b6b62;
+        font-size: 13px;
+        font-weight: 650;
+      }
       h2 {
         font-size: 21px;
         line-height: 1.35;
@@ -481,7 +489,9 @@
       <p id="note">
         Tab manual adalah tab Chromium biasa: login, formulir, unduhan, dan riwayat memakai profil
         browser ini. Saat kamu mengambil alih sesi agen, agen berhenti menerima hasil; tab agen
-        tetap berada di konteks terpisah. Jangan masukkan data pribadi ke tugas agen.
+        tetap berada di konteks terpisah. Sesi bridge memakai kredensial Brave hanya setelah kamu
+        menekan izin untuk host aktif dan izin interaksi; password tidak pernah ditampilkan atau
+        disimpan Lintas. Jangan masukkan data pribadi ke tugas agen.
       </p>
       <footer>
         <span>Tab manual: browser Chromium dengan profil lokal.</span
@@ -520,8 +530,18 @@
         if (!enabled) return { ok: false, message: 'Lintas agen sedang dimatikan.' };
         if (action === 'demo') rows = sample();
         if (action === 'close') rows = rows.filter((r) => r.id !== id);
-        if (action === 'take' || action === 'resume')
-          rows.find((r) => r.id === id).state = action === 'take' ? 'human' : 'agent';
+        if (action === 'allowWrite' || action === 'allowCredential') {
+          const row = rows.find((r) => r.id === id);
+          if (!row?.bridge) return { ok: false, message: 'Bukan sesi bridge.' };
+          if (action === 'allowWrite') row.bridge.write = true;
+          else row.bridge.credential = true;
+          return { ok: true };
+        }
+        if (action === 'take' || action === 'resume') {
+          const row = rows.find((r) => r.id === id);
+          row.state = action === 'take' ? 'human' : 'agent';
+          if (row.bridge) row.bridge = { write: false, credential: false };
+        }
         return { ok: true };
       }
       const send = preview ? local : window.lintas;
@@ -633,7 +653,16 @@
             node('span', '', s.label),
             node('span', 'tag', human ? 'Kendali kamu' : s.busy ? 'Sedang membaca' : 'Kendali agen'),
           );
-          const medium = s.mode === 'html' ? 'HTML' : s.hasTab ? 'Chromium' : '';
+          const medium =
+            s.mode === 'html'
+              ? 'HTML'
+              : s.hasTab
+                ? s.sessionMode === 'bridge'
+                  ? 'Chromium · Bridge'
+                  : 'Chromium'
+                : s.sessionMode === 'bridge'
+                  ? 'Bridge'
+                  : '';
           info.append(
             node('span', '', s.host || (human ? 'Pengamatan dijeda' : 'Menunggu halaman')),
             node('span', '', s.sources + ' sumber'),
@@ -645,6 +674,16 @@
               button('Hapus sesi dan tab', 'close', s.id, 'warning'),
             );
           } else {
+            if (s.sessionMode === 'bridge' && !human) {
+              if (s.host) {
+                if (s.bridge?.credential)
+                  tools.append(node('span', 'grant', 'Kredensial Brave diizinkan'));
+                else tools.append(button('Izinkan kredensial Brave', 'allowCredential', s.id));
+              }
+              if (s.bridge?.write)
+                tools.append(node('span', 'grant', 'Interaksi diizinkan'));
+              else tools.append(button('Izinkan interaksi', 'allowWrite', s.id));
+            }
             const toggle = button(
               human ? 'Lanjutkan agen' : 'Ambil alih',
               human ? 'resume' : 'take',
