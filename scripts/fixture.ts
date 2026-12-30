@@ -38,7 +38,7 @@ export async function startFixture(mode: 'reader' | 'fallback' = 'reader') {
     return JSON.parse(line) as Result;
   }
   async function peer(name: string) {
-    const client = new Client({ name, version: '0.4.0' });
+    const client = new Client({ name, version: '0.5.0' });
     clients.push(client);
     const transport = new StdioClientTransport({ command, args: ['mcp', name], env });
     await client.connect(transport);

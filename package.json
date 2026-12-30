@@ -1,6 +1,6 @@
 {
   "name": "lintas-browser",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit",
     "demo": "./lintas demo",
     "bench": "node scripts/bench.ts",
-    "test:browser": "node --test --test-isolation=none tests/chromium.live.ts tests/human.browser.ts",
+    "test:browser": "node --test --test-isolation=none --test-concurrency=1 tests/chromium.live.ts tests/human.browser.ts tests/bridge.browser.ts",
     "test:live": "node --test --test-isolation=none tests/public.live.ts"
   },
   "dependencies": {
