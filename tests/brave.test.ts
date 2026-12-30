@@ -5,7 +5,12 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { BraveBridge, decryptBravePassword } from '../src/brave.ts';
+import {
+  BraveBridge,
+  credentialOriginMatches,
+  decryptBravePassword,
+  sameCredentialHost,
+} from '../src/brave.ts';
 
 function encryptPassword(plain: string, secret: string, prefix = 'v10') {
   const key = pbkdf2Sync(secret, 'saltysalt', 1, 16, 'sha1');
@@ -42,6 +47,57 @@ test('dekripsi password Brave menolak kunci atau format yang salah', () => {
   assert.equal(decryptBravePassword(v11, 'kunci-keyring')?.toString('utf8'), 'unicode-✓');
   const empty = encryptPassword('', 'kunci-keyring');
   assert.equal(decryptBravePassword(empty, 'kunci-keyring'), null);
+});
+
+test('daftar host kredensial Brave hanya membaca metadata tanpa mendekripsi password', async () => {
+  assert.equal(sameCredentialHost('example.com', 'www.example.com'), true);
+  assert.equal(sameCredentialHost('www.example.com', 'example.com'), true);
+  assert.equal(sameCredentialHost('example.com', 'sub.example.com'), false);
+  assert.equal(sameCredentialHost('www.www.example.com', 'www.example.com'), false);
+  assert.equal(sameCredentialHost('www.example.com', 'www.www.example.com'), false);
+  assert.equal(sameCredentialHost('www2.example.com', 'example.com'), false);
+  assert.equal(sameCredentialHost('', ''), false);
+  assert.equal(credentialOriginMatches('EXAMPLE.COM', 'https://www.example.com/login'), true);
+  assert.equal(credentialOriginMatches('example.com', 'http://example.com/login'), false);
+  assert.equal(credentialOriginMatches('example.com', 'https://user:pw@example.com/login'), false);
+  assert.equal(credentialOriginMatches('example.com', 'https://example.com:8443/login'), false);
+
+  const root = mkdtempSync(join(tmpdir(), 'lintas-brave-hosts-'));
+  try {
+    const malformed = new Uint8Array([0x76, 0x31, 0x31, 0x00, 0xff, 0x7f]);
+    profile(root, 'Default', [
+      ['https://example.com/login', 'pengguna-example', malformed, 10],
+      ['https://www.example.com/', 'pengguna-www', malformed, 20],
+      ['https://sub.example.com/', 'pengguna-sub', malformed, 30],
+      ['http://insecure.test/', 'pengguna-http', malformed, 40],
+      ['https://user:pass@private.test/', 'pengguna-private', malformed, 50],
+      ['https://example.com:8443/port', 'pengguna-port', malformed, 55],
+      ['bukan-url', 'pengguna-rusak', malformed, 60],
+    ]);
+    profile(root, 'Profile 2', [
+      ['https://example.com/other', 'pengguna-duplikat', malformed, 70],
+      ['https://other.test/', 'pengguna-other', malformed, 70],
+    ]);
+    let secretRead = false;
+    const provider = new BraveBridge({
+      root,
+      secret: () => {
+        secretRead = true;
+        return 'tidak-dipakai';
+      },
+    });
+    assert.deepEqual(await provider.savedHosts(), [
+      'example.com',
+      'other.test',
+      'sub.example.com',
+      'www.example.com',
+    ]);
+    assert.equal(secretRead, false);
+    assert.equal(await provider.find('https://example.com/login'), null);
+    assert.equal(secretRead, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('BraveBridge membaca profil, mencocokkan host www, dan memakai fallback peanuts', async () => {

@@ -14,6 +14,8 @@ export type BraveCredential = {
 
 export interface CredentialProvider {
   find(rawUrl: string): Promise<BraveCredential | null>;
+  /** Origin hostnames that have saved logins; never usernames or passwords. */
+  savedHosts?(): Promise<string[]>;
 }
 
 type BraveOptions = {
@@ -70,17 +72,62 @@ function readKeyringSecret() {
   return secret || null;
 }
 
-function hostsMatch(targetHost: string, rawOrigin: string) {
+export function sameCredentialHost(targetHost: string, originHost: string) {
+  const host = targetHost.toLowerCase();
+  const origin = originHost.toLowerCase();
+  if (!host || !origin) return false;
+  if (host === origin) return true;
+  const bare = (value: string) =>
+    value.startsWith('www.') && !value.slice(4).startsWith('www.') ? value.slice(4) : null;
+  const hostBase = bare(host);
+  const originBase = bare(origin);
+  return (hostBase !== null && hostBase === origin) || (originBase !== null && originBase === host);
+}
+
+function originHostname(rawOrigin: string) {
   let origin: URL;
   try {
     origin = new URL(rawOrigin);
   } catch {
-    return false;
+    return null;
   }
-  if (origin.protocol !== 'https:' || origin.username || origin.password) return false;
-  const host = targetHost.toLowerCase();
-  const originHost = origin.hostname.toLowerCase();
-  return originHost === host || originHost === 'www.' + host || host === 'www.' + originHost;
+  if (
+    origin.protocol !== 'https:' ||
+    origin.username ||
+    origin.password ||
+    origin.port ||
+    !origin.hostname
+  )
+    return null;
+  return origin.hostname.toLowerCase();
+}
+
+export function credentialOriginMatches(targetHost: string, rawOrigin: string) {
+  const host = originHostname(rawOrigin);
+  return !!host && sameCredentialHost(targetHost, host);
+}
+
+async function readOrigins(database: string): Promise<string[]> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(database, { readOnly: true });
+      db.exec('PRAGMA query_only = ON');
+      const rows = db.prepare('SELECT origin_url FROM logins').all() as {
+        origin_url?: unknown;
+      }[];
+      return rows
+        .map((row) => (typeof row.origin_url === 'string' ? row.origin_url : ''))
+        .filter(Boolean);
+    } catch {
+      if (attempt === 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+  }
+  return [];
 }
 
 async function readRows(database: string): Promise<{ rows: LoginRow[]; profile: string }> {
@@ -160,6 +207,17 @@ export class BraveBridge implements CredentialProvider {
     return candidates;
   }
 
+  async savedHosts(): Promise<string[]> {
+    const found = new Set<string>();
+    for (const database of this.#databases()) {
+      for (const raw of await readOrigins(database)) {
+        const host = originHostname(raw);
+        if (host) found.add(host);
+      }
+    }
+    return [...found].sort();
+  }
+
   async find(rawUrl: string): Promise<BraveCredential | null> {
     let target: URL;
     try {
@@ -181,9 +239,10 @@ export class BraveBridge implements CredentialProvider {
     for (const database of this.#databases()) {
       const { rows, profile } = await readRows(database);
       for (const row of rows) {
-        if (typeof row.origin_url !== 'string' || !hostsMatch(host, row.origin_url)) continue;
+        if (typeof row.origin_url !== 'string' || !credentialOriginMatches(host, row.origin_url)) continue;
         if (!(row.password_value instanceof Uint8Array)) continue;
-        const originHost = new URL(row.origin_url).hostname.toLowerCase();
+        const originHost = originHostname(row.origin_url);
+        if (!originHost) continue;
         candidates.push({
           database,
           profile: profile || basename(resolve(database, '..')),
